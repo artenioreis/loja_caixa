@@ -67,6 +67,26 @@
 
 {% block content %}
 
+{% if pix_pendencias %}
+<div class="alert mb-4" style="background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4); color: #fecaca;">
+    <h5 class="fw-bold mb-2"><i class="fas fa-triangle-exclamation me-2"></i>PIX pago(s) sem venda registrada</h5>
+    <p class="mb-2 small">
+        O Mercado Pago confirmou o pagamento, mas a venda não pôde ser gravada
+        (normalmente por falta de estoque). Faça o estorno no painel do Mercado Pago
+        ou registre a venda manualmente após repor o estoque.
+    </p>
+    <ul class="mb-0 small">
+        {% for p in pix_pendencias %}
+        <li>
+            <strong>{{ p.referencia }}</strong> — R$ {{ "%.2f"|format(p.valor_total) }}
+            — {{ p.erro or 'sem detalhe' }}
+            {% if p.criado_em %}— {{ p.criado_em.strftime('%d/%m/%Y %H:%M') }}{% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}
+
 <div class="d-flex justify-content-between flex-wrap flex-md-nowrap align-items-center pt-2 pb-3 mb-4 border-bottom border-secondary border-opacity-25">
     <h1 class="h2 text-white fw-bold"><i class="fas fa-tachometer-alt text-primary me-2"></i> Dashboard</h1>
     <div class="btn-toolbar mb-2 mb-md-0">
@@ -153,10 +173,19 @@
             <p class="mb-2">Os seguintes caixas foram abertos em dias anteriores e não foram fechados:</p>
             <ul class="mb-0">
             {% for caixa in caixas_esquecidos %}
-                <li class="mb-1">
+                <li class="mb-3">
                     <strong>Operador:</strong> {{ caixa.usuario.nome }} |
                     <strong>Aberto desde:</strong> <span class="text-white">{{ caixa.data_abertura.strftime('%d/%m/%Y %H:%M') }}</span> |
                     <strong>Saldo Inicial:</strong> R$ {{ "%.2f"|format(caixa.saldo_inicial) }}
+                    <form method="POST" action="{{ url_for('forcar_fechamento_caixa', movimento_id=caixa.id) }}"
+                          class="d-flex gap-2 mt-2" onsubmit="return confirm('Fechar o caixa deste operador?');">
+                        <input type="number" step="0.01" min="0" name="saldo_final"
+                               class="form-control form-control-sm" placeholder="Saldo contado (opcional)"
+                               style="max-width: 220px;">
+                        <button type="submit" class="btn btn-sm btn-danger">
+                            <i class="fas fa-lock me-1"></i> Forçar fechamento
+                        </button>
+                    </form>
                 </li>
             {% endfor %}
             </ul>
@@ -204,14 +233,16 @@
                     <hr class="border-secondary opacity-25 my-4">
                     
                     <h6 class="text-secondary fw-bold mb-3"><i class="fas fa-cogs me-2"></i> Módulos do Sistema</h6>
-                    <a href="{{ url_for('toggle_orcamento') }}" class="btn btn-glass d-flex justify-content-between align-items-center {% if orcamento_ativo %}border-success{% else %}border-secondary{% endif %}">
-                        <span><i class="fas fa-file-invoice-dollar me-2"></i> Orçamentos</span>
-                        {% if orcamento_ativo %}
-                            <span class="badge badge-glass-success">ATIVADO</span>
-                        {% else %}
-                            <span class="badge badge-glass-secondary">DESATIVADO</span>
-                        {% endif %}
-                    </a>
+                    <form method="POST" action="{{ url_for('toggle_orcamento') }}" class="d-grid">
+                        <button type="submit" class="btn btn-glass d-flex justify-content-between align-items-center {% if orcamento_ativo %}border-success{% else %}border-secondary{% endif %}">
+                            <span><i class="fas fa-file-invoice-dollar me-2"></i> Orçamentos</span>
+                            {% if orcamento_ativo %}
+                                <span class="badge badge-glass-success">ATIVADO</span>
+                            {% else %}
+                                <span class="badge badge-glass-secondary">DESATIVADO</span>
+                            {% endif %}
+                        </button>
+                    </form>
                     {% endif %}
                 </div>
             </div>

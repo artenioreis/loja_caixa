@@ -1,0 +1,29 @@
+# Ambiente virtual
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Banco de dados e backups (contêm dados reais de vendas)
+instance/
+*.db
+*.db-wal
+*.db-shm
+
+# Build / empacotamento
+build/
+dist/
+*.spec.bak
+
+# Logs e relatórios gerados
+*.log
+Relatorio_*.xlsx
+relatorio_*.xlsx
+
+# Sistema
+.DS_Store
+Thumbs.db
+desktop.ini

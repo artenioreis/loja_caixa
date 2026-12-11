@@ -107,6 +107,41 @@ class ItemVenda(db.Model):
     preco_unitario = db.Column(db.Float, nullable=False)
     subtotal = db.Column(db.Float, nullable=False)
 
+
+class PagamentoPix(db.Model):
+    """
+    Sessão de pagamento PIX online (Mercado Pago Orders API).
+
+    O carrinho fica guardado aqui até o Mercado Pago confirmar o pagamento.
+    Só quando o pagamento é aprovado é que a Venda, os itens e a baixa de
+    estoque são criados (em uma única transação).
+    """
+    __tablename__ = 'pagamentos_pix'
+
+    id = db.Column(db.Integer, primary_key=True)
+    referencia = db.Column(db.String(40), unique=True, nullable=False)
+    usuario_id = db.Column(db.Integer, db.ForeignKey('usuarios.id'), nullable=False)
+    venda_id = db.Column(db.Integer, db.ForeignKey('vendas.id'), nullable=True)
+
+    valor_total = db.Column(db.Float, nullable=False)
+    itens_json = db.Column(db.Text, nullable=False)
+    orcamento_origem_id = db.Column(db.Integer, nullable=True)
+
+    provedor = db.Column(db.String(20), nullable=False, default='mercadopago')
+    order_id = db.Column(db.String(64), unique=True, nullable=True)
+    status_mp = db.Column(db.String(30), nullable=True)
+    status_detalhe = db.Column(db.String(40), nullable=True)
+    qr_code = db.Column(db.Text, nullable=True)
+    qr_code_base64 = db.Column(db.Text, nullable=True)
+    ticket_url = db.Column(db.String(500), nullable=True)
+    erro = db.Column(db.String(255), nullable=True)
+    expira_em = db.Column(db.DateTime, nullable=True)
+    criado_em = db.Column(db.DateTime, default=datetime.now)
+    atualizado_em = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
+
+    usuario = db.relationship('Usuario', backref='pagamentos_pix')
+    venda = db.relationship('Venda', backref='pagamento_pix')
+
 class Configuracao(db.Model):
     __tablename__ = 'configuracoes'
     

@@ -43,6 +43,11 @@ a = Analysis(
         # Pandas / openpyxl
         'pandas',
         'openpyxl',
+        # Servidor WSGI de produção
+        'waitress',
+        # Integração PIX online (Mercado Pago)
+        'requests',
+        'certifi',
         # Outros
         'jinja2',
         'click',

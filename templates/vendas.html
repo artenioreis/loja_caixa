@@ -313,14 +313,56 @@
                         
                         <div class="mb-3 text-center p-3 rounded" id="campo-pix-qrcode" style="display: none; background: rgba(0,0,0,0.2);">
                             <label class="form-label text-white fw-bold"><i class="fab fa-pix text-info me-2"></i> Pague com PIX</label>
+
+                            {% if pix_online_ativo %}
+                            <!-- PIX ONLINE (Mercado Pago) -->
+                            <div id="pix-online-pane">
+                                <p class="text-secondary mb-2" style="font-size: 0.9rem;">
+                                    Confirme a venda para gerar o QR Code. O valor é de
+                                    <strong class="text-white">R$ <span id="modal-total-pix" class="text-white fw-bold">0.00</span></strong>.
+                                </p>
+
+                                <div id="pix-aguardando" class="text-info small mb-2">
+                                    <i class="fas fa-qrcode me-1"></i> Clique em <strong>Confirmar Venda</strong> para gerar a cobrança.
+                                </div>
+
+                                <img id="pix-qr-img" alt="QR Code PIX"
+                                     class="img-fluid rounded border border-secondary p-1 bg-white"
+                                     style="max-width: 220px; display: none;">
+
+                                <div id="pix-status" class="mt-2 small fw-bold text-warning" style="display: none;"></div>
+
+                                <div class="input-group input-group-sm mt-2" id="pix-copia-cola-grupo" style="display: none;">
+                                    <input type="text" class="form-control glass-input" id="pix-copia-cola"
+                                           readonly placeholder="Código PIX Copia e Cola">
+                                    <button type="button" class="btn btn-glass" id="btn-copiar-pix" title="Copiar código PIX">
+                                        <i class="fas fa-copy"></i>
+                                    </button>
+                                </div>
+
+                                <button type="button" class="btn btn-sm btn-outline-danger mt-2" id="btn-cancelar-pix" style="display: none;">
+                                    <i class="fas fa-times me-1"></i> Cancelar cobrança PIX
+                                </button>
+                            </div>
+                            {% else %}
+                            <!-- PIX MANUAL (QR Code estático) -->
                             <p class="text-secondary" style="font-size: 0.9rem;">
                                 Aponte a câmera para o QR Code e transfira o valor exato (R$ <span id="modal-total-pix" class="text-white fw-bold">0.00</span>).
                             </p>
-                            
-                            <img src="{{ url_for('static', filename='images/qrcode_pix_loja.png') }}" 
-                                 alt="QR Code PIX da Loja" 
-                                 class="img-fluid rounded border border-secondary p-1 bg-white" 
+                            <img src="{{ url_for('static', filename='images/qrcode_pix_loja.png') }}"
+                                 id="pix-qr-estatico"
+                                 alt="QR Code PIX da Loja"
+                                 class="img-fluid rounded border border-secondary p-1 bg-white"
                                  style="max-width: 200px;">
+                            {% endif %}
+
+                            <div class="mt-2">
+                                <button type="button" class="btn btn-sm btn-outline-info"
+                                        id="btn-imprimir-pix"
+                                        {% if pix_online_ativo %}style="display: none;"{% endif %}>
+                                    <i class="fas fa-print me-1"></i> Imprimir QR Code
+                                </button>
+                            </div>
                         </div>
                     </div>
                     
@@ -351,6 +393,18 @@
 {% block extra_js %}
 <script>
 document.addEventListener('DOMContentLoaded', function() {
+
+    /**
+     * Escapa texto antes de inserir em innerHTML (evita XSS).
+     */
+    function escapeHtml(valor) {
+        return String(valor ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
     
     // =========================================================================
     // VARIÁVEIS DE ESTADO
@@ -388,9 +442,26 @@ document.addEventListener('DOMContentLoaded', function() {
     const inputValorMultiploCartao = document.getElementById('valor_multiplo_cartao');
     const inputValorMultiploPix = document.getElementById('valor_multiplo_pix');
     
-    // --- Elementos PIX (Existente) ---
+    // --- Elementos PIX ---
     const campoPixQrcode = document.getElementById('campo-pix-qrcode');
     const modalTotalPix = document.getElementById('modal-total-pix');
+    const pixOnlineAtivo = {{ 'true' if pix_online_ativo else 'false' }};
+    const pixQrImg = document.getElementById('pix-qr-img');
+    const pixAguardando = document.getElementById('pix-aguardando');
+    const pixStatus = document.getElementById('pix-status');
+    const pixCopiaCola = document.getElementById('pix-copia-cola');
+    const pixCopiaColaGrupo = document.getElementById('pix-copia-cola-grupo');
+    const btnCopiarPix = document.getElementById('btn-copiar-pix');
+    const btnCancelarPix = document.getElementById('btn-cancelar-pix');
+    const btnImprimirPix = document.getElementById('btn-imprimir-pix');
+    const pixQrEstatico = document.getElementById('pix-qr-estatico');
+    const modalFinalizarEl = document.getElementById('modalFinalizar');
+
+    // Estado do PIX online
+    let pixPendente = null;       // referência da cobrança em andamento
+    let pixPollTimer = null;      // timer do polling
+    let pixConcluido = false;     // evita cancelar ao fechar após sucesso
+    let pixExpiraEm = null;       // ISO de expiração da cobrança atual
 
     // =========================================================================
     //           INÍCIO DOS NOVOS ELEMENTOS (MODAL DE BUSCA)
@@ -424,7 +495,7 @@ document.addEventListener('DOMContentLoaded', function() {
             
             if (!response.ok) {
                 const error = await response.json();
-                infoProdutoDiv.innerHTML = `<p class="text-danger fw-bold">${error.error}</p>`;
+                infoProdutoDiv.innerHTML = `<p class="text-danger fw-bold">${escapeHtml(error.error)}</p>`;
                 produtoAtual = null;
                 return;
             }
@@ -436,7 +507,7 @@ document.addEventListener('DOMContentLoaded', function() {
             let img_html = '';
             if (produto.imagem_url) {
                 // A API agora retorna a URL completa
-                img_html = `<img src="${produto.imagem_url}" alt="${produto.nome}" id="produto-info-img">`;
+                img_html = `<img src="${escapeHtml(produto.imagem_url)}" alt="${escapeHtml(produto.nome)}" id="produto-info-img">`;
             } else {
                 img_html = '<i class="fas fa-image fa-3x text-muted mb-2"></i>';
             }
@@ -444,7 +515,7 @@ document.addEventListener('DOMContentLoaded', function() {
             // Atualiza o painel de informações
             infoProdutoDiv.innerHTML = `
                 ${img_html}
-                <h5 class="text-primary mb-0">${produto.nome}</h5>
+                <h5 class="text-primary mb-0">${escapeHtml(produto.nome)}</h5>
                 <h3 class="fw-bold">R$ ${produto.preco_venda.toFixed(2)}</h3>
                 <small class="text-muted">Estoque: ${produto.estoque_atual}</small>
             `;
@@ -528,7 +599,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const tr = document.createElement('tr');
             tr.innerHTML = `
                 <td><strong class="text-secondary">${index + 1}</strong></td>
-                <td class="fw-bold text-white">${item.nome}</td>
+                <td class="fw-bold text-white">${escapeHtml(item.nome)}</td>
                 <td>
                     <div class="d-flex align-items-center gap-2">
                         <button class="btn btn-sm btn-glass px-2 py-0 fs-5" onclick="alterarQuantidadeItem(${item.id}, -1)" title="Diminuir unidade">
@@ -650,6 +721,14 @@ document.addEventListener('DOMContentLoaded', function() {
             campoPixQrcode.style.display = 'block'; // Mostra campo "QR Code"
             inputValorPago.value = totalVenda.toFixed(2);
             troco = 0;
+
+            if (btnImprimirPix) {
+                const temQrOnline = pixOnlineAtivo && pixQrImg
+                    && pixQrImg.src && pixQrImg.style.display !== 'none';
+                // No PIX online o botão só aparece depois de gerar a cobrança.
+                btnImprimirPix.style.display = (pixOnlineAtivo && !temQrOnline)
+                    ? 'none' : 'inline-block';
+            }
             
         } else if (selectFormaPagamento.value === 'multiplo') {
             camposMultiplo.style.display = 'block'; // Mostra campos múltiplos
@@ -678,12 +757,408 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
     
+    // =========================================================================
+    //                    PIX ONLINE (MERCADO PAGO)
+    // =========================================================================
+    const TEXTO_CONFIRMAR_VENDA = '<i class="fas fa-save me-2"></i> Confirmar Venda';
+
+    function descreverStatusPix(status, detalhe) {
+        const mapa = {
+            'action_required': 'Aguardando o pagamento do cliente...',
+            'waiting_payment': 'Aguardando o pagamento do cliente...',
+            'waiting_transfer': 'Aguardando o pagamento do cliente...',
+            'processing': 'Pagamento em processamento...',
+            'in_process': 'Pagamento em processamento...',
+            'processed': 'Pagamento aprovado!',
+            'accredited': 'Pagamento aprovado!',
+            'canceled': 'Cobrança cancelada.',
+            'expired': 'Cobrança expirada. Gere um novo QR Code.',
+            'refunded': 'Pagamento estornado.',
+            'failed': 'Pagamento recusado.',
+            'erro': 'Não foi possível gerar a cobrança.'
+        };
+        return mapa[detalhe] || mapa[status] || 'Aguardando confirmação do pagamento...';
+    }
+
+    function definirStatusPix(texto, classe) {
+        if (!pixStatus) return;
+        pixStatus.className = 'mt-2 small fw-bold ' + (classe || 'text-warning');
+        pixStatus.textContent = texto;
+        pixStatus.style.display = 'block';
+    }
+
+    function pararPollingPix() {
+        if (pixPollTimer) {
+            clearInterval(pixPollTimer);
+            pixPollTimer = null;
+        }
+    }
+
+    function escaparHtmlPix(texto) {
+        return String(texto == null ? '' : texto)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function formatarExpiracaoPix(iso) {
+        if (!iso) return '';
+        const data = new Date(iso);
+        if (isNaN(data.getTime())) return '';
+        return data.toLocaleString('pt-BR', {
+            day: '2-digit', month: '2-digit', year: 'numeric',
+            hour: '2-digit', minute: '2-digit'
+        });
+    }
+
+    function imprimirQrPix() {
+        const origem = pixOnlineAtivo
+            ? (pixQrImg ? pixQrImg.src : '')
+            : (pixQrEstatico ? pixQrEstatico.src : '');
+
+        if (!origem) {
+            alert('Gere a cobrança PIX antes de imprimir o QR Code.');
+            return;
+        }
+
+        const loja1 = {{ cupom_linha1|tojson }};
+        const loja2 = {{ cupom_linha2|tojson }};
+        const loja3 = {{ cupom_linha3|tojson }};
+        const loja4 = {{ cupom_linha4|tojson }};
+        const valor = modalTotalPix ? modalTotalPix.textContent : '';
+        const referencia = pixOnlineAtivo ? (pixPendente || '') : '';
+        const validade = formatarExpiracaoPix(pixExpiraEm);
+
+        const linhasLoja = [loja1, loja2, loja3, loja4]
+            .filter(linha => linha && String(linha).trim())
+            .map(linha => `<div>${escaparHtmlPix(linha)}</div>`)
+            .join('');
+
+        const janela = window.open('', '_blank', 'width=480,height=760');
+        if (!janela) {
+            alert('Permita pop-ups neste site para imprimir o QR Code.');
+            return;
+        }
+
+        const html = `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>QR Code PIX - R$ ${escaparHtmlPix(valor)}</title>
+<style>
+  @page { margin: 5mm; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body { font-family: Arial, Helvetica, sans-serif; color: #111; text-align: center; }
+  .loja { font-size: 11px; line-height: 1.35; color: #333; }
+  .loja div:first-child { font-size: 14px; font-weight: bold; color: #000; }
+  h1 { font-size: 16px; margin: 10px 0 2px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .valor { font-size: 26px; font-weight: bold; margin: 2px 0 10px; }
+  .qr { width: 40mm; height: 40mm; max-width: 100%; object-fit: contain; image-rendering: pixelated; }
+  .aviso { font-size: 11px; color: #222; margin-top: 8px; }
+  .ref { font-size: 10px; color: #555; margin-top: 4px; word-break: break-all; }
+  .acoes { margin-top: 14px; }
+  .acoes button { font-size: 14px; padding: 8px 20px; cursor: pointer; }
+  @media print { .acoes { display: none; } }
+</style>
+</head>
+<body>
+  <div class="loja">${linhasLoja}</div>
+  <h1>Pague com PIX</h1>
+  <div class="valor">R$ ${escaparHtmlPix(valor)}</div>
+  <img class="qr" src="${origem}" alt="QR Code PIX">
+  <div class="aviso">Escaneie o QR Code com o aplicativo do seu banco e confirme o valor.</div>
+  ${referencia ? `<div class="ref">Referência: ${escaparHtmlPix(referencia)}</div>` : ''}
+  ${validade ? `<div class="ref">Cobrança válida até: ${escaparHtmlPix(validade)}</div>` : ''}
+  <div class="acoes"><button type="button" onclick="window.print()">Imprimir</button></div>
+</body>
+</html>`;
+
+        janela.document.open();
+        janela.document.write(html);
+        janela.document.close();
+
+        // Abre o diálogo de impressão depois que o QR (data URL) é renderizado.
+        setTimeout(() => {
+            try {
+                janela.focus();
+                janela.print();
+            } catch (erro) {
+                console.error('Falha ao abrir a impressão do PIX:', erro);
+            }
+        }, 500);
+    }
+
+    function mostrarQrPix(base64, copiaCola) {
+        if (!pixQrImg) return;
+        if (base64) {
+            let src = String(base64);
+            if (!src.startsWith('data:image')) {
+                const prefixo = src.startsWith('/9j/') ? 'data:image/jpeg;base64,' : 'data:image/png;base64,';
+                src = prefixo + src;
+            }
+            pixQrImg.src = src;
+            pixQrImg.style.display = 'block';
+        }
+        if (pixAguardando) pixAguardando.style.display = 'none';
+        if (pixCopiaCola && copiaCola) {
+            pixCopiaCola.value = copiaCola;
+            pixCopiaColaGrupo.style.display = 'flex';
+        }
+        if (btnImprimirPix) btnImprimirPix.style.display = 'inline-block';
+    }
+
+    function resetPixUi() {
+        pararPollingPix();
+        pixPendente = null;
+        pixConcluido = false;
+        pixExpiraEm = null;
+
+        if (pixQrImg) {
+            pixQrImg.style.display = 'none';
+            pixQrImg.removeAttribute('src');
+        }
+        if (pixStatus) {
+            pixStatus.style.display = 'none';
+            pixStatus.textContent = '';
+        }
+        if (pixAguardando) {
+            pixAguardando.style.display = 'block';
+            pixAguardando.innerHTML = '<i class="fas fa-qrcode me-1"></i> Clique em <strong>Confirmar Venda</strong> para gerar a cobrança.';
+        }
+        if (pixCopiaCola) pixCopiaCola.value = '';
+        if (pixCopiaColaGrupo) pixCopiaColaGrupo.style.display = 'none';
+        if (btnCancelarPix) btnCancelarPix.style.display = 'none';
+        if (btnImprimirPix) {
+            // No PIX manual o QR estático continua disponível para impressão.
+            btnImprimirPix.style.display = pixOnlineAtivo ? 'none' : 'inline-block';
+        }
+
+        // Reabilita os campos de pagamento
+        selectFormaPagamento.disabled = false;
+        inputValorPago.disabled = false;
+        inputValorMultiploDinheiro.disabled = false;
+        inputValorMultiploCartao.disabled = false;
+        inputValorMultiploPix.disabled = false;
+        btnConfirmarVenda.disabled = false;
+        btnConfirmarVenda.innerHTML = TEXTO_CONFIRMAR_VENDA;
+    }
+
+    function bloquearCamposDurantePix() {
+        selectFormaPagamento.disabled = true;
+        inputValorPago.disabled = true;
+        inputValorMultiploDinheiro.disabled = true;
+        inputValorMultiploCartao.disabled = true;
+        inputValorMultiploPix.disabled = true;
+        btnConfirmarVenda.disabled = true;
+        btnConfirmarVenda.innerHTML = '<i class="fas fa-spinner fa-spin me-2"></i> Aguardando PIX...';
+    }
+
+    async function lerRespostaJson(response) {
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.indexOf('application/json') === -1) {
+            throw new Error('Sessão expirada. Recarregue a página e faça login novamente.');
+        }
+        return response.json();
+    }
+
+    async function iniciarCobrancaPix() {
+        if (pixPendente) return;
+
+        btnConfirmarVenda.disabled = true;
+        btnConfirmarVenda.innerHTML = '<i class="fas fa-spinner fa-spin me-2"></i> Gerando PIX...';
+        if (pixAguardando) {
+            pixAguardando.style.display = 'block';
+            pixAguardando.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i> Gerando cobrança no Mercado Pago...';
+        }
+
+        try {
+            const response = await fetch('/api/pix/criar', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    itens: carrinho.map(item => ({ id: item.id, quantidade: item.qtd })),
+                    orcamento_origem_id: orcamentoCarregadoId
+                })
+            });
+
+            const resultado = await lerRespostaJson(response);
+            if (!response.ok) {
+                throw new Error(resultado.error || 'Erro ao gerar a cobrança PIX.');
+            }
+
+            if (resultado.pago && resultado.venda_id) {
+                concluirVendaPix(resultado.venda_id);
+                return;
+            }
+
+            pixPendente = resultado.referencia;
+            pixConcluido = false;
+            pixExpiraEm = resultado.expira_em || null;
+            bloquearCamposDurantePix();
+            mostrarQrPix(resultado.qr_code_base64, resultado.qr_code);
+            definirStatusPix(descreverStatusPix(resultado.status, resultado.status_detalhe), 'text-warning');
+            if (btnCancelarPix) btnCancelarPix.style.display = 'inline-block';
+
+            iniciarPollingPix(resultado.referencia);
+        } catch (erro) {
+            console.error('Erro ao gerar PIX:', erro);
+            alert(`Erro: ${erro.message}`);
+            resetPixUi();
+        }
+    }
+
+    function iniciarPollingPix(referencia) {
+        pararPollingPix();
+        let tentativas = 0;
+
+        const consultar = async () => {
+            tentativas += 1;
+            try {
+                const response = await fetch(`/api/pix/${encodeURIComponent(referencia)}/status`, {
+                    headers: { 'Accept': 'application/json' }
+                });
+
+                // 502 = instabilidade momentânea com o Mercado Pago; continua tentando.
+                if (response.status === 502) {
+                    definirStatusPix('Conexão instável com o Mercado Pago. Tentando novamente...', 'text-warning');
+                    return;
+                }
+
+                const dados = await lerRespostaJson(response);
+
+                if (dados.pago && dados.venda_id) {
+                    concluirVendaPix(dados.venda_id);
+                    return;
+                }
+
+                if (dados.status === 'pago_sem_estoque') {
+                    pararPollingPix();
+                    pixPendente = null;
+                    if (btnCancelarPix) btnCancelarPix.style.display = 'none';
+                    definirStatusPix(dados.erro || 'PIX pago, mas a venda não pôde ser registrada. Procure o administrador.', 'text-danger');
+                    return;
+                }
+
+                if (['canceled', 'expired', 'failed', 'refunded', 'erro'].includes(dados.status)) {
+                    pararPollingPix();
+                    pixPendente = null;
+                    if (btnCancelarPix) btnCancelarPix.style.display = 'none';
+                    if (pixQrImg) pixQrImg.style.display = 'none';
+                    definirStatusPix(descreverStatusPix(dados.status, dados.status_detalhe), 'text-danger');
+                    selectFormaPagamento.disabled = false;
+                    btnConfirmarVenda.disabled = false;
+                    btnConfirmarVenda.innerHTML = TEXTO_CONFIRMAR_VENDA;
+                    if (pixAguardando) {
+                        pixAguardando.style.display = 'block';
+                        pixAguardando.innerHTML = '<i class="fas fa-qrcode me-1"></i> Clique em <strong>Confirmar Venda</strong> para gerar uma nova cobrança.';
+                    }
+                    return;
+                }
+
+                const segundos = tentativas * 4;
+                definirStatusPix(
+                    descreverStatusPix(dados.status, dados.status_detalhe) + ` (${segundos}s)`,
+                    'text-warning'
+                );
+            } catch (erro) {
+                console.error('Erro ao consultar PIX:', erro);
+                if (String(erro.message).indexOf('Sessão expirada') !== -1) {
+                    pararPollingPix();
+                    pixPendente = null;
+                    definirStatusPix('Sessão expirada. Recarregue a página e faça login novamente.', 'text-danger');
+                    return;
+                }
+                definirStatusPix('Sem conexão com o servidor. Tentando novamente...', 'text-warning');
+            }
+        };
+
+        consultar();
+        pixPollTimer = setInterval(consultar, 4000);
+    }
+
+    function concluirVendaPix(vendaId) {
+        pixConcluido = true;
+        pararPollingPix();
+        pixPendente = null;
+        if (btnCancelarPix) btnCancelarPix.style.display = 'none';
+        definirStatusPix('Pagamento aprovado! Venda registrada com sucesso.', 'text-success');
+
+        window.open('/venda/cupom/' + vendaId, '_blank', 'width=500,height=700');
+
+        carrinho = [];
+        orcamentoCarregadoId = null;
+        document.getElementById('badge-orcamento').classList.add('d-none');
+        renderizarCarrinho();
+        limparFormularioProduto();
+        modalFinalizarVenda.hide();
+        setTimeout(resetPixUi, 500);
+    }
+
+    async function cancelarCobrancaPix(silencioso) {
+        const referencia = pixPendente;
+        pararPollingPix();
+
+        if (!referencia) {
+            resetPixUi();
+            return true;
+        }
+
+        try {
+            const response = await fetch(`/api/pix/${encodeURIComponent(referencia)}/cancelar`, {
+                method: 'POST',
+                headers: { 'Accept': 'application/json' }
+            });
+            const dados = await lerRespostaJson(response);
+
+            if (!response.ok) {
+                if (dados.venda_id) {
+                    // O pagamento foi aprovado antes do cancelamento.
+                    concluirVendaPix(dados.venda_id);
+                    return true;
+                }
+                if (!silencioso) {
+                    alert(dados.error || 'Não foi possível cancelar a cobrança PIX.');
+                }
+                // Mantém a cobrança e volta a consultar o status.
+                iniciarPollingPix(referencia);
+                return false;
+            }
+
+            resetPixUi();
+            if (!silencioso) {
+                alert('Cobrança PIX cancelada.');
+            }
+            return true;
+        } catch (erro) {
+            console.error('Erro ao cancelar PIX:', erro);
+            if (!silencioso) {
+                alert(`Erro: ${erro.message}`);
+            }
+            iniciarPollingPix(referencia);
+            return false;
+        }
+    }
+
     /**
      * Envia os dados da venda para o backend
      */
     async function finalizarVenda() {
         const totalVenda = carrinho.reduce((acc, item) => acc + item.subtotal, 0);
         const formaPagamento = selectFormaPagamento.value;
+
+        // PIX online: gera a cobrança e aguarda a confirmação do Mercado Pago.
+        if (formaPagamento === 'pix' && pixOnlineAtivo) {
+            if (carrinho.length === 0) {
+                alert('Adicione itens ao carrinho antes de finalizar a venda.');
+                return;
+            }
+            await iniciarCobrancaPix();
+            return;
+        }
+
         let valorPago = parseFloat(inputValorPago.value) || 0;
         
         let valorDinheiro = 0;
@@ -854,12 +1329,12 @@ document.addEventListener('DOMContentLoaded', function() {
             orcamentos.forEach(orc => {
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
-                    <td><strong>${orc.numero}</strong></td>
-                    <td>${orc.data}</td>
-                    <td>${orc.operador}</td>
+                    <td><strong>${escapeHtml(orc.numero)}</strong></td>
+                    <td>${escapeHtml(orc.data)}</td>
+                    <td>${escapeHtml(orc.operador)}</td>
                     <td>R$ ${orc.total.toFixed(2)}</td>
                     <td>
-                        <button class="btn btn-sm btn-primary" onclick="carregarOrcamento(${orc.id}, '${orc.numero}')">
+                        <button class="btn btn-sm btn-primary" onclick="carregarOrcamento(${orc.id})">
                             <i class="fas fa-download"></i> Carregar
                         </button>
                     </td>
@@ -876,7 +1351,7 @@ document.addEventListener('DOMContentLoaded', function() {
     /**
      * Carrega os itens de um orçamento para o carrinho do PDV
      */
-    window.carregarOrcamento = async function(id, numero) {
+    window.carregarOrcamento = async function(id) {
         if (carrinho.length > 0) {
             if (!confirm('O carrinho atual não está vazio. Deseja substituí-lo pelos itens deste orçamento?')) {
                 return;
@@ -895,7 +1370,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 nome: item.nome,
                 preco: item.preco_venda,
                 qtd: item.quantidade,
-                subtotal: item.subtotal
+                subtotal: item.subtotal,
+                estoque_atual: item.estoque_atual
             }));
             
             // Define a variável global
@@ -972,14 +1448,14 @@ document.addEventListener('DOMContentLoaded', function() {
             
             // Imagem (ou ícone)
             const imgHtml = produto.imagem_url
-                ? `<img src="${produto.imagem_url}" alt="${produto.nome}">`
+                ? `<img src="${escapeHtml(produto.imagem_url)}" alt="${escapeHtml(produto.nome)}">`
                 : `<div class="d-flex align-items-center justify-content-center" style="width: 50px; height: 50px; background: #eee; margin-right: 15px; border-radius: 5px;"><i class="fas fa-image text-muted"></i></div>`;
 
             // Informações (Nome, Estoque)
             const infoHtml = `
                 <div class="info">
-                    <span class="nome">${produto.nome}</span>
-                    <span class="detalhes">Cód: ${produto.codigo_barras} | Estoque: ${produto.estoque_atual}</span>
+                    <span class="nome">${escapeHtml(produto.nome)}</span>
+                    <span class="detalhes">Cód: ${escapeHtml(produto.codigo_barras)} | Estoque: ${produto.estoque_atual}</span>
                 </div>
             `;
             
@@ -1017,8 +1493,9 @@ document.addEventListener('DOMContentLoaded', function() {
         produtoAtual = {
             id: produto.id,
             nome: produto.nome,
-            preco_venda: produto.preco_venda
-            // os outros campos não são necessários para adicionarAoCarrinho
+            preco_venda: produto.preco_venda,
+            estoque_atual: produto.estoque_atual,
+            codigo_barras: produto.codigo_barras
         };
         
         // 2. Chama a função de adicionar ao carrinho
@@ -1082,6 +1559,57 @@ document.addEventListener('DOMContentLoaded', function() {
     inputValorMultiploDinheiro.addEventListener('input', atualizarModalPagamento);
     inputValorMultiploCartao.addEventListener('input', atualizarModalPagamento);
     inputValorMultiploPix.addEventListener('input', atualizarModalPagamento);
+
+    // --- PIX online: copiar código, cancelar e controlar o fechamento do modal ---
+    if (btnCopiarPix) {
+        btnCopiarPix.addEventListener('click', async () => {
+            const codigo = pixCopiaCola.value.trim();
+            if (!codigo) return;
+            try {
+                if (navigator.clipboard && window.isSecureContext) {
+                    await navigator.clipboard.writeText(codigo);
+                } else {
+                    pixCopiaCola.removeAttribute('readonly');
+                    pixCopiaCola.select();
+                    document.execCommand('copy');
+                    pixCopiaCola.setAttribute('readonly', 'readonly');
+                }
+                const conteudoOriginal = btnCopiarPix.innerHTML;
+                btnCopiarPix.innerHTML = '<i class="fas fa-check text-success"></i>';
+                setTimeout(() => { btnCopiarPix.innerHTML = conteudoOriginal; }, 1500);
+            } catch (erro) {
+                alert('Não foi possível copiar automaticamente. Selecione o código e copie manualmente.');
+            }
+        });
+    }
+
+    if (btnCancelarPix) {
+        btnCancelarPix.addEventListener('click', () => {
+            if (confirm('Cancelar esta cobrança PIX?')) {
+                cancelarCobrancaPix(false);
+            }
+        });
+    }
+
+    if (btnImprimirPix) {
+        btnImprimirPix.addEventListener('click', imprimirQrPix);
+    }
+
+    modalFinalizarEl.addEventListener('show.bs.modal', () => {
+        if (!pixPendente) {
+            resetPixUi();
+        }
+    });
+
+    modalFinalizarEl.addEventListener('hide.bs.modal', (evento) => {
+        if (!pixPendente || pixConcluido) return;
+        evento.preventDefault();
+        if (confirm('Existe uma cobrança PIX em andamento. Deseja cancelá-la e fechar?')) {
+            cancelarCobrancaPix(true).then((cancelado) => {
+                if (cancelado) modalFinalizarVenda.hide();
+            });
+        }
+    });
     
     // Atalhos do teclado (MODIFICADO)
     document.addEventListener('keydown', (e) => {

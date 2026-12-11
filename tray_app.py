@@ -27,6 +27,23 @@ def get_base_dir():
 
 BASE_DIR = get_base_dir()
 
+# ── Em modo executável, mantém o banco em uma pasta persistente ───────────
+# Sem isso, o PyInstaller usa uma pasta temporária e as vendas se perdem a
+# cada reinicialização do programa.
+if getattr(sys, 'frozen', False):
+    instance_dir = os.path.join(BASE_DIR, 'instance')
+    try:
+        os.makedirs(instance_dir, exist_ok=True)
+        db_destino = os.path.join(instance_dir, 'loja.db')
+        db_origem = resource_path(os.path.join('instance', 'loja.db'))
+        if not os.path.exists(db_destino) and os.path.exists(db_origem):
+            import shutil
+            shutil.copy2(db_origem, db_destino)
+            print(f'[CAIXA NSG] Banco de dados copiado para {db_destino}')
+        os.environ.setdefault('CAIXA_NSG_INSTANCE_DIR', instance_dir)
+    except OSError as erro:
+        print(f'[CAIXA NSG] Aviso: não foi possível preparar a pasta instance: {erro}')
+
 # ── Redireciona logs para arquivo (evita crash sem console) ───────────────
 log_path = os.path.join(BASE_DIR, 'caixa_nsg.log')
 try:
@@ -62,19 +79,26 @@ def iniciar_flask():
             os.makedirs(app.instance_path, exist_ok=True)
             if not os.path.exists(db_path):
                 print(f'[CAIXA NSG] Criando banco de dados em {db_path}...')
-                init_db()
+
+        # Garante tabelas e backup diário também em bancos já existentes
+        init_db()
 
         # Sinaliza que está pronto antes de bloquear no serve
         servidor_pronto.set()
         print(f'[CAIXA NSG] Servidor iniciado em {URL}')
 
-        app.run(
-            host=HOST,
-            port=PORT,
-            debug=False,
-            threaded=True,
-            use_reloader=False,
-        )
+        try:
+            from waitress import serve
+            serve(app, host=HOST, port=PORT, threads=8)
+        except ImportError:
+            print('[CAIXA NSG] waitress não instalado; usando servidor Flask de desenvolvimento.')
+            app.run(
+                host=HOST,
+                port=PORT,
+                debug=False,
+                threaded=True,
+                use_reloader=False,
+            )
     except Exception as e:
         print(f'[CAIXA NSG] ERRO ao iniciar Flask: {e}')
         servidor_pronto.set()   # libera a espera mesmo em erro

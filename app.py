@@ -1,11 +1,29 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, jsonify
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session, make_response
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
 from database import db
-from sqlalchemy import func, or_ # <-- IMPORTAÇÃO ADICIONADA
-from models import Usuario, Produto, Venda, ItemVenda, MovimentoCaixa, Configuracao, MovimentoEstoque
+from sqlalchemy import func, or_, update
+from models import (Usuario, Produto, Venda, ItemVenda, MovimentoCaixa,
+                    Configuracao, MovimentoEstoque, PagamentoPix)
 # Importações de data/hora atualizadas (agora usando APENAS HORA LOCAL)
 from datetime import datetime, timedelta, date, time
+import hashlib
+import hmac
+import io
+import json
+import logging
 import os
+import secrets
+import threading
+import time as _time
+from logging.handlers import RotatingFileHandler
+from urllib.parse import urlsplit
+
+# Cliente HTTP usado na integração PIX (Mercado Pago).
+# Importação opcional para o sistema continuar funcionando sem a dependência.
+try:
+    import requests
+except ImportError:  # pragma: no cover - só ocorre se requirements não foi instalado
+    requests = None
 # NOVAS IMPORTAÇÕES PARA UPLOAD E NOME DE ARQUIVO SEGURO
 from werkzeug.utils import secure_filename
 
@@ -13,8 +31,6 @@ from werkzeug.utils import secure_filename
 #               INÍCIO DAS NOVAS IMPORTAÇÕES (EXCEL)
 # =======================================================
 import pandas as pd
-import io
-from flask import make_response
 # =======================================================
 #                FIM DAS NOVAS IMPORTAÇÕES
 # =======================================================
@@ -31,21 +47,209 @@ def allowed_file(filename):
            filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 # -------------------------------
 
+# =========================================================
+#           VALIDAÇÃO E CONVERSÃO DE DADOS
+# =========================================================
+
+class DadosInvalidos(Exception):
+    """Erro de validação de dados enviados pelo usuário."""
+    pass
+
+
+class FalhaPix(Exception):
+    """Falha de comunicação/negócio com o provedor de PIX (Mercado Pago)."""
+    pass
+
+
+def _texto(valor, campo, obrigatorio=False, max_len=None):
+    """Normaliza um texto vindo de formulário/JSON."""
+    if valor is None:
+        valor = ''
+    valor = str(valor).strip()
+    if obrigatorio and not valor:
+        raise DadosInvalidos(f'O campo "{campo}" é obrigatório.')
+    if max_len and len(valor) > max_len:
+        valor = valor[:max_len]
+    return valor
+
+
+def _decimal(valor, campo, padrao=None):
+    """Converte texto em float aceitando vírgula como separador decimal."""
+    if valor is None or str(valor).strip() == '':
+        if padrao is not None:
+            return float(padrao)
+        raise DadosInvalidos(f'Informe um valor para "{campo}".')
+    texto = str(valor).strip()
+    if ',' in texto:
+        texto = texto.replace('.', '').replace(',', '.')
+    try:
+        return float(texto)
+    except (TypeError, ValueError):
+        raise DadosInvalidos(f'Valor numérico inválido em "{campo}".')
+
+
+def _inteiro(valor, campo, padrao=None):
+    """Converte texto em int de forma segura."""
+    if valor is None or str(valor).strip() == '':
+        if padrao is not None:
+            return int(padrao)
+        raise DadosInvalidos(f'Informe um valor para "{campo}".')
+    try:
+        return int(float(str(valor).strip().replace(',', '.')))
+    except (TypeError, ValueError):
+        raise DadosInvalidos(f'Valor inteiro inválido em "{campo}".')
+
+
+def _email_valido(valor):
+    """Validação simples de e-mail (formato usuario@dominio.tld)."""
+    email = _texto(valor, 'Email', obrigatorio=True, max_len=100).lower()
+    if ' ' in email or email.count('@') != 1:
+        raise DadosInvalidos('Informe um email válido.')
+    usuario, dominio = email.split('@', 1)
+    if not usuario or '.' not in dominio or dominio.startswith('.') or dominio.endswith('.'):
+        raise DadosInvalidos('Informe um email válido.')
+    return email
+
+
+def _money(valor):
+    """Arredonda valores monetários para 2 casas decimais."""
+    return round(float(valor or 0) + 1e-9, 2)
+
+
+def _gerar_numero_venda(prefixo='V'):
+    """Gera um número único para venda/orçamento (cabe em String(20))."""
+    base = f"{prefixo}{int(datetime.now().timestamp())}"
+    sufixo = secrets.token_hex(2).upper()
+    return f"{base}{sufixo}"[:20]
+
+
+def _url_interna_segura(target):
+    """Garante que o redirecionamento pós-login fique no próprio sistema."""
+    if not target:
+        return False
+    if '\\' in target or target.startswith('//'):
+        return False
+    partes = urlsplit(target)
+    if partes.scheme or partes.netloc:
+        return False
+    return target.startswith('/')
+
+
+def _referrer_interno():
+    """Devolve o caminho do referrer apenas se for do mesmo servidor."""
+    referrer = request.referrer
+    if not referrer:
+        return None
+    partes = urlsplit(referrer)
+    if partes.netloc and partes.netloc != request.host:
+        return None
+    caminho = partes.path or ''
+    if not caminho.startswith('/'):
+        return None
+    if partes.query:
+        caminho = f'{caminho}?{partes.query}'
+    return caminho
+
+
+def _normalizar_codigo_barras(valor):
+    """Converte códigos de barras lidos do Excel em texto sem perder zeros."""
+    if valor is None:
+        return ''
+    try:
+        if pd.isna(valor):
+            return ''
+    except (TypeError, ValueError):
+        pass
+
+    texto = str(valor).strip()
+    if texto.lower() in ('', 'nan', 'none'):
+        return ''
+
+    # floats lidos pelo pandas viram "7890001.0" — remove a parte decimal
+    if texto.endswith('.0'):
+        try:
+            return str(int(float(texto)))
+        except ValueError:
+            pass
+    return texto
+
+
+def _carregar_secret_key(app):
+    """Carrega a SECRET_KEY do ambiente ou de um arquivo local persistente."""
+    chave = os.environ.get('CAIXA_NSG_SECRET_KEY')
+    if chave:
+        return chave
+
+    caminho = os.path.join(app.instance_path, '.secret_key')
+    try:
+        os.makedirs(app.instance_path, exist_ok=True)
+        if os.path.exists(caminho):
+            with open(caminho, 'r', encoding='utf-8') as arquivo:
+                chave = arquivo.read().strip()
+            if chave:
+                return chave
+        chave = secrets.token_hex(32)
+        with open(caminho, 'w', encoding='utf-8') as arquivo:
+            arquivo.write(chave)
+        return chave
+    except OSError:
+        # Último recurso: chave aleatória por execução
+        return secrets.token_hex(32)
+
+
+def _configurar_logging(app):
+    """Configura log em arquivo com rotação (funciona também no executável)."""
+    os.makedirs(app.instance_path, exist_ok=True)
+    log_dir = os.path.join(app.instance_path, 'logs')
+    os.makedirs(log_dir, exist_ok=True)
+
+    if not app.logger.handlers:
+        handler = RotatingFileHandler(
+            os.path.join(log_dir, 'caixa_nsg.log'),
+            maxBytes=2 * 1024 * 1024,
+            backupCount=5,
+            encoding='utf-8',
+        )
+        handler.setFormatter(logging.Formatter(
+            '%(asctime)s [%(levelname)s] %(message)s'
+        ))
+        app.logger.addHandler(handler)
+
+    app.logger.setLevel(logging.INFO)
+
+
+# =========================================================
+#           CONTROLE DE TENTATIVAS DE LOGIN
+# =========================================================
+_tentativas_login = {}
+_tentativas_lock = threading.Lock()
+MAX_TENTATIVAS_LOGIN = 5
+BLOQUEIO_LOGIN_SEGUNDOS = 15 * 60
+
 
 def create_app():
     """
     Função factory para criar a aplicação Flask
     """
-    app = Flask(__name__)
+    # Permite que o executável (tray_app) guarde o banco ao lado do .exe,
+    # em vez de dentro da pasta temporária do PyInstaller.
+    instance_dir = os.environ.get('CAIXA_NSG_INSTANCE_DIR')
+    if instance_dir:
+        os.makedirs(instance_dir, exist_ok=True)
+        app = Flask(__name__, instance_path=os.path.abspath(instance_dir))
+    else:
+        app = Flask(__name__)
     
     # =========================================================
     # CONFIGURAÇÕES PARA REDE MULTI-PDV
     # =========================================================
-    # SECRET_KEY fixa e forte — sessões sobrevivem a reinicializações
-    app.config['SECRET_KEY'] = 'NSG@2025#CaixaSeguro!K9mXpQrZ'
+    # SECRET_KEY via variável de ambiente ou arquivo local (nunca fixa no código)
+    app.config['SECRET_KEY'] = _carregar_secret_key(app)
 
     # SQLite com WAL mode para suportar leituras simultâneas de múltiplos PDVs
-    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///loja.db'
+    app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get(
+        'CAIXA_NSG_DATABASE_URL', 'sqlite:///loja.db'
+    )
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
     # Pool de conexões: permite múltiplas conexões simultâneas sem timeout
@@ -64,8 +268,15 @@ def create_app():
     # Sessão permanente por 8 horas (turno de trabalho)
     from datetime import timedelta
     app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=8)
+    app.config['SESSION_COOKIE_HTTPONLY'] = True
     app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-    app.config['SESSION_COOKIE_SECURE'] = False  # True se usar HTTPS
+    # Ative CAIXA_NSG_HTTPS=1 quando o sistema for servido por HTTPS
+    app.config['SESSION_COOKIE_SECURE'] = os.environ.get('CAIXA_NSG_HTTPS', '').lower() in ('1', 'true', 'sim')
+
+    # Limite de upload (16 MB) — evita arquivos gigantes derrubarem o servidor
+    app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
+
+    _configurar_logging(app)
     
     # --- CONFIGURAÇÕES DE UPLOAD ---
     # Caminho absoluto para salvar os arquivos
@@ -95,7 +306,27 @@ def create_app():
             cursor.execute('PRAGMA foreign_keys=ON')     # Integridade referencial
             cursor.execute('PRAGMA busy_timeout=30000')  # 30s de espera em lock
             cursor.close()
-    
+
+    # =========================================================
+    #           PÁGINAS DE ERRO AMIGÁVEIS
+    # =========================================================
+    @app.errorhandler(413)
+    def arquivo_muito_grande(_erro):
+        flash('Arquivo muito grande. O limite é de 16 MB.', 'danger')
+        return redirect(_referrer_interno() or url_for('produtos_importar')), 303
+
+    @app.errorhandler(404)
+    def pagina_nao_encontrada(_erro):
+        return render_template('erro.html', codigo=404,
+                               mensagem='Página não encontrada.'), 404
+
+    @app.errorhandler(500)
+    def erro_interno(erro):
+        app.logger.exception('Erro interno em %s: %s', request.path, erro)
+        db.session.rollback()
+        return render_template('erro.html', codigo=500,
+                               mensagem='Ocorreu um erro interno. Tente novamente.'), 500
+
     return app
 
 # Cria a aplicação
@@ -110,8 +341,14 @@ login_manager.login_message = 'Por favor, faça login para acessar esta página.
 @login_manager.user_loader
 def load_user(user_id):
     """Carrega o usuário a partir do ID na sessão"""
-    # CORREÇÃO: Usando a nova sintaxe do SQLAlchemy
-    return db.session.get(Usuario, int(user_id))
+    try:
+        usuario = db.session.get(Usuario, int(user_id))
+    except (TypeError, ValueError):
+        return None
+    # Usuário desativado perde o acesso imediatamente
+    if usuario and not usuario.ativo:
+        return None
+    return usuario
 
 # =============================================================================
 # FUNÇÃO AUXILIAR PARA VERIFICAR CAIXA ABERTO
@@ -156,19 +393,42 @@ def login():
         return redirect(url_for('vendas'))
     
     if request.method == 'POST':
-        email = request.form.get('email')
-        senha = request.form.get('senha')
-        
+        email = (request.form.get('email') or '').strip().lower()
+        senha = request.form.get('senha') or ''
+
+        chave_tentativa = f"{request.remote_addr}|{email}"
+        agora = _time.time()
+        with _tentativas_lock:
+            # Evita crescimento indefinido do dicionário em execuções longas
+            if len(_tentativas_login) > 1000:
+                expirados = [
+                    chave for chave, dados in _tentativas_login.items()
+                    if agora - dados['inicio'] >= BLOQUEIO_LOGIN_SEGUNDOS
+                ]
+                for chave in expirados:
+                    _tentativas_login.pop(chave, None)
+
+            registro = _tentativas_login.get(chave_tentativa)
+            if (registro and registro['falhas'] >= MAX_TENTATIVAS_LOGIN
+                    and agora - registro['inicio'] < BLOQUEIO_LOGIN_SEGUNDOS):
+                restante = int((BLOQUEIO_LOGIN_SEGUNDOS - (agora - registro['inicio'])) / 60) + 1
+                flash(f'Muitas tentativas de login. Tente novamente em ~{restante} minuto(s).', 'danger')
+                return render_template('login.html'), 429
+
         # Busca usuário pelo email
         usuario = Usuario.query.filter_by(email=email, ativo=True).first()
         
         # Verifica se usuário existe e senha está correta
         if usuario and usuario.check_senha(senha):
+            with _tentativas_lock:
+                _tentativas_login.pop(chave_tentativa, None)
+
             login_user(usuario)
-            
-            # Redireciona para a página que tentava acessar ou dashboard/vendas
+            session.permanent = True
+
+            # Redireciona apenas para caminhos internos (evita open redirect)
             next_page = request.args.get('next')
-            if next_page:
+            if _url_interna_segura(next_page):
                 return redirect(next_page)
             
             if current_user.is_admin():
@@ -176,6 +436,12 @@ def login():
             else:
                 return redirect(url_for('vendas'))
         else:
+            with _tentativas_lock:
+                registro = _tentativas_login.get(chave_tentativa)
+                if not registro or agora - registro['inicio'] >= BLOQUEIO_LOGIN_SEGUNDOS:
+                    _tentativas_login[chave_tentativa] = {'inicio': agora, 'falhas': 1}
+                else:
+                    registro['falhas'] += 1
             flash('Email ou senha incorretos!', 'danger')
     
     return render_template('login.html')
@@ -204,6 +470,385 @@ def set_config(chave, valor):
         conf = Configuracao(chave=chave, valor=str(valor))
         db.session.add(conf)
     db.session.commit()
+
+
+# =============================================================================
+#        PIX ONLINE - MERCADO PAGO (CHECKOUT API ORDERS)
+# =============================================================================
+# Documentação usada:
+# https://www.mercadopago.com.br/developers/pt/docs/checkout-api-orders/payment-integration/websites/pix
+#
+# Fluxo:
+#   1. O PDV chama /api/pix/criar com os itens do carrinho.
+#   2. O servidor cria uma "order" no Mercado Pago e devolve o QR Code.
+#   3. O PDV consulta /api/pix/<referencia>/status até o pagamento ser aprovado.
+#   4. Somente quando aprovado a venda, os itens e a baixa de estoque são gravados.
+# =============================================================================
+
+MP_API_BASE = os.environ.get('MP_API_BASE', 'https://api.mercadopago.com').rstrip('/')
+_MP_TIMEOUT = float(os.environ.get('MP_TIMEOUT', '15') or 15)
+
+# Status de pagamento considerados aprovados no Orders API.
+PIX_STATUS_APROVADO = {'processed'}
+# Status finais em que não existe mais cobrança em aberto.
+PIX_STATUS_ENCERRADO = {'canceled', 'expired', 'refunded', 'failed'}
+
+# Evita que duas requisições simultâneas (polling + webhook) criem a venda
+# duas vezes para o mesmo PIX. O SQLite já serializa escritas, mas o lock
+# garante a idempotência também dentro do processo.
+_pix_lock = threading.Lock()
+
+
+def _mp_config(chave, env=None, default=''):
+    """Lê uma configuração do Mercado Pago (variável de ambiente tem prioridade)."""
+    if env:
+        valor_env = os.environ.get(env)
+        if valor_env:
+            return valor_env.strip()
+    return (get_config(f'mp_{chave}', default) or '').strip()
+
+
+def _mp_access_token():
+    return _mp_config('access_token', 'MP_ACCESS_TOKEN')
+
+
+def _mp_mascarar(valor):
+    """Mostra apenas os 4 últimos caracteres de uma credencial."""
+    valor = (valor or '').strip()
+    if not valor:
+        return ''
+    if len(valor) <= 4:
+        return '••••'
+    return '••••' + valor[-4:]
+
+
+def _mp_payer_email():
+    """E-mail do pagador exigido pelo Mercado Pago na criação da order."""
+    return (_mp_config('payer_email', 'MP_PAYER_EMAIL')
+            or 'pagamentos@loja.local')
+
+
+def _mp_webhook_secret():
+    return _mp_config('webhook_secret', 'MP_WEBHOOK_SECRET')
+
+
+def _mp_expiracao_pix():
+    """Duração ISO-8601 da cobrança PIX (mínimo 30 min, máximo 30 dias)."""
+    bruto = _mp_config('pix_expiracao_min', 'MP_PIX_EXPIRACAO_MIN', '30')
+    try:
+        minutos = int(float(bruto))
+    except (TypeError, ValueError):
+        minutos = 30
+    minutos = max(30, min(minutos, 30 * 24 * 60))
+    return f'PT{minutos}M', minutos
+
+
+def _pix_online_ativo():
+    """PIX online exige token configurado e a opção ativada pelo administrador."""
+    ativo = (_mp_config('pix_ativo', 'MP_PIX_ATIVO', 'False') or '').lower()
+    return bool(_mp_access_token()) and ativo in ('1', 'true', 'sim', 'on')
+
+
+def _mp_requisicao(metodo, caminho, corpo=None, chave_idempotencia=None):
+    """Executa uma chamada autenticada à API do Mercado Pago."""
+    token = _mp_access_token()
+    if not token:
+        raise FalhaPix('PIX online não configurado. Informe o Access Token do Mercado Pago nas Configurações.')
+    if requests is None:
+        raise FalhaPix("Biblioteca 'requests' não instalada. Execute: pip install -r requirements.txt")
+
+    cabecalhos = {
+        'Authorization': f'Bearer {token}',
+        'Accept': 'application/json',
+    }
+    if corpo is not None:
+        cabecalhos['Content-Type'] = 'application/json'
+    if chave_idempotencia:
+        cabecalhos['X-Idempotency-Key'] = chave_idempotencia
+
+    try:
+        resposta = requests.request(
+            metodo,
+            f'{MP_API_BASE}{caminho}',
+            json=corpo,
+            headers=cabecalhos,
+            timeout=_MP_TIMEOUT,
+        )
+    except Exception as erro:
+        app.logger.warning('Falha de comunicação com Mercado Pago: %s', erro)
+        raise FalhaPix('Não foi possível falar com o Mercado Pago. Verifique a internet e tente novamente.')
+
+    if resposta.status_code >= 400:
+        detalhe = ''
+        codigos = []
+        try:
+            dados = resposta.json()
+        except ValueError:
+            dados = None
+        if isinstance(dados, dict):
+            detalhe = str(dados.get('message') or dados.get('error') or '').strip()
+            causas = dados.get('cause') or dados.get('causes') or dados.get('errors') or []
+            if isinstance(causas, list):
+                partes = []
+                for causa in causas:
+                    if isinstance(causa, dict):
+                        codigo = str(causa.get('code') or '').strip()
+                        if codigo:
+                            codigos.append(codigo)
+                        texto = (causa.get('description') or causa.get('message')
+                                 or causa.get('code'))
+                        if texto:
+                            partes.append(str(texto))
+                if not detalhe:
+                    detalhe = '; '.join(partes)
+        if 'invalid_credentials' in codigos:
+            detalhe = (
+                'O Access Token foi recusado. A Orders API do Mercado Pago não '
+                'aceita credenciais que começam com TEST-. Use as credenciais de '
+                'PRODUÇÃO de um usuário de teste (sandbox) ou as credenciais de '
+                'produção da sua conta real.'
+            )
+        if not detalhe:
+            detalhe = (resposta.text or '')[:200].strip()
+        app.logger.warning(
+            'Mercado Pago %s %s respondeu %s: %s',
+            metodo, caminho, resposta.status_code, detalhe
+        )
+        raise FalhaPix(
+            f'Mercado Pago recusou a cobrança ({resposta.status_code}). '
+            f'{detalhe or "Verifique as credenciais e tente novamente."}'
+        )
+
+    try:
+        return resposta.json()
+    except ValueError:
+        raise FalhaPix('O Mercado Pago devolveu uma resposta inválida.')
+
+
+def _mp_extrair_pagamento(order):
+    """Normaliza os campos de uma order do Mercado Pago."""
+    order = order or {}
+    pagamentos = (order.get('transactions') or {}).get('payments') or []
+    pagamento = pagamentos[0] if pagamentos else {}
+    metodo = pagamento.get('payment_method') or {}
+    return {
+        'order_id': order.get('id'),
+        'status': order.get('status'),
+        'status_detalhe': order.get('status_detail'),
+        'payment_status': pagamento.get('status'),
+        'payment_status_detail': pagamento.get('status_detail'),
+        'qr_code': metodo.get('qr_code'),
+        'qr_code_base64': metodo.get('qr_code_base64'),
+        'ticket_url': metodo.get('ticket_url'),
+    }
+
+
+def _pix_atualizar_registro(pagamento, info):
+    """Copia os dados retornados pelo Mercado Pago para o registro local."""
+    if info.get('order_id'):
+        pagamento.order_id = str(info['order_id'])[:64]
+
+    status = info.get('status') or ''
+    if status:
+        pagamento.status_mp = status[:30]
+    detalhe = info.get('status_detalhe') or info.get('payment_status_detail') or ''
+    if detalhe:
+        pagamento.status_detalhe = str(detalhe)[:40]
+    if info.get('qr_code'):
+        pagamento.qr_code = info['qr_code']
+    if info.get('qr_code_base64'):
+        pagamento.qr_code_base64 = info['qr_code_base64']
+    if info.get('ticket_url'):
+        pagamento.ticket_url = str(info['ticket_url'])[:500]
+    if info.get('status') not in PIX_STATUS_ENCERRADO:
+        pagamento.erro = None
+
+
+def _pix_resposta(pagamento, venda=None, erro=None):
+    """Monta o JSON devolvido ao PDV sobre uma cobrança PIX."""
+    pago = bool(pagamento.venda_id)
+    return {
+        'referencia': pagamento.referencia,
+        'status': 'finalizado' if pago else pagamento.status_mp,
+        'status_detalhe': pagamento.status_detalhe,
+        'valor_total': pagamento.valor_total,
+        'pago': pago,
+        'venda_id': pagamento.venda_id,
+        'numero_venda': venda.numero_venda if venda else None,
+        'erro': erro or pagamento.erro,
+        'qr_code': None if pago else pagamento.qr_code,
+        'qr_code_base64': None if pago else pagamento.qr_code_base64,
+        'ticket_url': None if pago else pagamento.ticket_url,
+        'expira_em': pagamento.expira_em.isoformat() if pagamento.expira_em else None,
+    }
+
+
+def _id_orcamento_origem(valor):
+    try:
+        return int(valor) if valor else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _pix_finalizar_venda(pagamento):
+    """
+    Cria a venda definitiva de um PIX aprovado.
+
+    A venda, a baixa de estoque e os movimentos são gravados em uma única
+    transação. Se algo falhar (por exemplo, estoque esgotado), nada é gravado
+    e o erro é registrado na cobrança para conferência manual.
+    """
+    pagamento_id = pagamento.id
+    with _pix_lock:
+        # Recarrega para evitar duplicidade entre polling e webhook.
+        db.session.expire_all()
+        pagamento = db.session.get(PagamentoPix, pagamento_id)
+        if not pagamento:
+            raise DadosInvalidos('Cobrança PIX não encontrada.')
+        if pagamento.venda_id:
+            return db.session.get(Venda, pagamento.venda_id)
+
+        try:
+            itens_salvos = json.loads(pagamento.itens_json or '[]')
+        except (TypeError, ValueError):
+            itens_salvos = []
+        if not isinstance(itens_salvos, list) or not itens_salvos:
+            raise DadosInvalidos('Cobrança PIX sem itens válidos.')
+
+        itens = []
+        for item in itens_salvos:
+            if not isinstance(item, dict):
+                raise DadosInvalidos('Itens da cobrança PIX inválidos.')
+            try:
+                produto = db.session.get(Produto, int(item.get('id')))
+                quantidade = int(item.get('quantidade'))
+            except (TypeError, ValueError):
+                raise DadosInvalidos('Itens da cobrança PIX inválidos.')
+            if not produto or quantidade <= 0:
+                raise DadosInvalidos('Produto da cobrança PIX não encontrado.')
+            itens.append((produto, quantidade))
+
+        # Mantém os preços do momento da cobrança (o valor já foi pago).
+        itens_venda_db = []
+        valor_calculado = 0.0
+        for produto, quantidade in itens:
+            preco = _money(produto.preco_venda)
+            subtotal = _money(preco * quantidade)
+            valor_calculado = _money(valor_calculado + subtotal)
+            itens_venda_db.append(ItemVenda(
+                produto_id=produto.id,
+                quantidade=quantidade,
+                preco_unitario=preco,
+                subtotal=subtotal
+            ))
+
+        valor_total = _money(pagamento.valor_total)
+        if abs(valor_calculado - valor_total) > 0.01:
+            app.logger.warning(
+                'PIX %s: valor cobrado %.2f difere do preço atual %.2f',
+                pagamento.referencia, valor_total, valor_calculado
+            )
+
+        nova_venda = Venda(
+            numero_venda=_gerar_numero_venda('V'),
+            valor_total=valor_total,
+            valor_pago=valor_total,
+            troco=0.0,
+            valor_dinheiro=0.0,
+            valor_cartao=0.0,
+            valor_pix=valor_total,
+            forma_pagamento='pix',
+            status='finalizada',
+            usuario_id=pagamento.usuario_id
+        )
+        nova_venda.itens = itens_venda_db
+
+        # Baixa atômica de estoque (mesma regra da venda presencial).
+        for produto, quantidade in itens:
+            resultado = db.session.execute(
+                update(Produto)
+                .where(
+                    Produto.id == produto.id,
+                    Produto.ativo.is_(True),
+                    Produto.estoque_atual >= quantidade
+                )
+                .values(estoque_atual=Produto.estoque_atual - quantidade)
+            )
+            if resultado.rowcount != 1:
+                raise DadosInvalidos(
+                    f'PIX aprovado, mas o estoque de {produto.nome} acabou. '
+                    'Faça o estorno do pagamento no Mercado Pago.'
+                )
+
+        # Converte orçamento de origem, se pertencer ao mesmo operador.
+        if pagamento.orcamento_origem_id:
+            orcamento = db.session.get(Venda, pagamento.orcamento_origem_id)
+            if (orcamento and orcamento.status == 'orcamento'
+                    and orcamento.usuario_id == pagamento.usuario_id):
+                orcamento.status = 'aprovado'
+
+        db.session.add(nova_venda)
+        db.session.flush()
+
+        for item in itens_venda_db:
+            db.session.add(MovimentoEstoque(
+                produto_id=item.produto_id,
+                quantidade=item.quantidade,
+                tipo_movimento='saida',
+                usuario_id=pagamento.usuario_id,
+                referencia_id=nova_venda.id,
+                observacao=f'Venda {nova_venda.numero_venda} (PIX online)'
+            ))
+
+        pagamento.venda_id = nova_venda.id
+        pagamento.status_mp = 'processed'
+        pagamento.status_detalhe = 'accredited'
+        pagamento.erro = None
+        db.session.commit()
+        return nova_venda
+
+
+def _validar_assinatura_webhook():
+    """
+    Valida o cabeçalho x-signature do Mercado Pago (HMAC SHA-256).
+
+    Se nenhum segredo estiver configurado, a validação é ignorada para não
+    impedir testes iniciais. Em produção recomenda-se sempre configurar.
+    """
+    segredo = _mp_webhook_secret()
+    if not segredo:
+        return True
+
+    assinatura = request.headers.get('x-signature', '')
+    request_id = request.headers.get('x-request-id', '')
+    data_id = (request.args.get('data.id') or request.args.get('data_id') or '').lower()
+
+    ts = hash_recebido = None
+    for parte in assinatura.split(','):
+        chave, _, valor = parte.partition('=')
+        chave = chave.strip()
+        valor = valor.strip()
+        if chave == 'ts':
+            ts = valor
+        elif chave == 'v1':
+            hash_recebido = valor
+    if not ts or not hash_recebido:
+        return False
+
+    partes = []
+    if data_id:
+        partes.append(f'id:{data_id}')
+    if request_id:
+        partes.append(f'request-id:{request_id}')
+    partes.append(f'ts:{ts}')
+    manifesto = ';'.join(partes) + ';'
+
+    calculado = hmac.new(
+        segredo.encode('utf-8'),
+        manifesto.encode('utf-8'),
+        hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(calculado, hash_recebido)
 
 @app.context_processor
 def inject_context():
@@ -234,6 +879,7 @@ def inject_context():
         movimento_atual=movimento_atual,
         now=datetime.now(), # <-- CORRIGIDO
         orcamento_ativo=orcamento_ativo,
+        pix_online_ativo=_pix_online_ativo(),
         logo_empresa=logo_empresa,
         cupom_linha1=cupom_linha1,
         cupom_linha2=cupom_linha2,
@@ -367,7 +1013,11 @@ def dashboard():
                          total_produtos=total_produtos,
                          movimento_atual=movimento_atual,
                          caixas_esquecidos=caixas_esquecidos,
-                         status_caixas=status_caixas)
+                         status_caixas=status_caixas,
+                         pix_pendencias=PagamentoPix.query.filter(
+                             PagamentoPix.venda_id.is_(None),
+                             PagamentoPix.status_mp == 'pago_sem_estoque'
+                         ).order_by(PagamentoPix.criado_em.desc()).all())
 # =============================================================================
 #           FIM DA ROTA MODIFICADA (DASHBOARD)
 # =============================================================================
@@ -376,7 +1026,7 @@ def dashboard():
 # ROTAS DE CONFIGURAÇÕES GERAIS
 # =============================================================================
 
-@app.route('/config/toggle_orcamento')
+@app.route('/config/toggle_orcamento', methods=['POST'])
 @login_required
 def toggle_orcamento():
     if not current_user.is_admin():
@@ -409,6 +1059,41 @@ def configuracoes():
         set_config('cupom_linha2', cupom_linha2)
         set_config('cupom_linha3', cupom_linha3)
         set_config('cupom_linha4', cupom_linha4)
+
+        # ---------------------------------------------------------------
+        #   PIX ONLINE (MERCADO PAGO)
+        # ---------------------------------------------------------------
+        # Campos secretos só são sobrescritos quando o admin digita algo.
+        # Deixar em branco mantém o valor atual.
+        if request.form.get('mp_limpar_credenciais'):
+            set_config('mp_access_token', '')
+            set_config('mp_public_key', '')
+            set_config('mp_webhook_secret', '')
+            set_config('mp_pix_ativo', 'False')
+            flash('Credenciais do Mercado Pago removidas. O PIX online foi desativado.', 'warning')
+        else:
+            for chave in ('mp_access_token', 'mp_public_key', 'mp_webhook_secret'):
+                valor = request.form.get(chave, '').strip()
+                if valor:
+                    set_config(chave, valor)
+
+            set_config('mp_pix_ativo', 'True' if request.form.get('mp_pix_ativo') else 'False')
+
+            email_pagador = request.form.get('mp_payer_email', '').strip()
+            if email_pagador:
+                try:
+                    email_pagador = _email_valido(email_pagador)
+                    set_config('mp_payer_email', email_pagador)
+                except DadosInvalidos:
+                    flash('E-mail do pagador PIX inválido. O valor anterior foi mantido.', 'warning')
+
+            expiracao = request.form.get('mp_pix_expiracao_min', '').strip()
+            if expiracao:
+                try:
+                    minutos = max(30, min(int(float(expiracao)), 30 * 24 * 60))
+                    set_config('mp_pix_expiracao_min', str(minutos))
+                except (TypeError, ValueError):
+                    flash('Tempo de expiração do PIX inválido. Use minutos (mínimo 30).', 'warning')
         
         # Lógica de Upload do Logo da Empresa
         if 'logo_file' in request.files:
@@ -436,10 +1121,29 @@ def configuracoes():
                 else:
                     flash('Extensão de imagem para o logo não permitida. Use PNG, JPG, JPEG, WEBP, GIF ou ICO.', 'danger')
                     
+        if _mp_access_token().upper().startswith('TEST-'):
+            flash(
+                'Atenção: o Access Token salvo começa com TEST- e será recusado pela '
+                'Orders API do Mercado Pago. Use as credenciais de PRODUÇÃO de um '
+                'usuário de teste (sandbox) ou as credenciais de produção reais.',
+                'warning'
+            )
+
         flash('Configurações atualizadas com sucesso!', 'success')
         return redirect(url_for('configuracoes'))
         
-    return render_template('configuracoes.html')
+    return render_template(
+        'configuracoes.html',
+        mp_token_mascarado=_mp_mascarar(_mp_access_token()),
+        mp_public_key_mascarada=_mp_mascarar(_mp_config('public_key', 'MP_PUBLIC_KEY')),
+        mp_webhook_secret_mascarado=_mp_mascarar(_mp_webhook_secret()),
+        mp_payer_email=_mp_config('payer_email', 'MP_PAYER_EMAIL'),
+        mp_pix_expiracao_min=_mp_expiracao_pix()[1],
+        mp_pix_ativo=_mp_config('pix_ativo', 'MP_PIX_ATIVO', 'False').lower() in ('1', 'true', 'sim', 'on'),
+        mp_token_via_env=bool(os.environ.get('MP_ACCESS_TOKEN')),
+        mp_token_teste=_mp_access_token().upper().startswith('TEST-'),
+        mp_pix_disponivel=_pix_online_ativo()
+    )
 
 # =============================================================================
 # ROTAS DO MÓDULO DE CAIXA
@@ -459,11 +1163,19 @@ def abrir_caixa():
         return redirect(url_for('vendas'))
     
     if request.method == 'POST':
-        saldo_inicial = float(request.form.get('saldo_inicial', 0))
+        try:
+            saldo_inicial = _decimal(request.form.get('saldo_inicial'), 'Saldo Inicial')
+        except DadosInvalidos as erro:
+            flash(str(erro), 'danger')
+            return render_template('abrir_caixa.html')
+
+        if saldo_inicial < 0:
+            flash('O saldo inicial não pode ser negativo.', 'danger')
+            return render_template('abrir_caixa.html')
         
         # Cria novo movimento de caixa (models.py usará datetime.now() por padrão)
         novo_caixa = MovimentoCaixa(
-            saldo_inicial=saldo_inicial,
+            saldo_inicial=_money(saldo_inicial),
             usuario_id=current_user.id,
             status='aberto'
         )
@@ -498,8 +1210,17 @@ def fechar_caixa():
     
     # --- LÓGICA DO MÉTODO POST (Onde o fechamento ocorre) ---
     if request.method == 'POST':
-        saldo_final = float(request.form.get('saldo_final', 0))
-        
+        try:
+            saldo_final = _decimal(request.form.get('saldo_final'), 'Saldo Final')
+        except DadosInvalidos as erro:
+            flash(str(erro), 'danger')
+            return redirect(url_for('fechar_caixa'))
+
+        if saldo_final < 0:
+            flash('O saldo final contado não pode ser negativo.', 'danger')
+            return redirect(url_for('fechar_caixa'))
+
+        saldo_final = _money(saldo_final)
         # ===========================================================
         #           CORREÇÃO DE FUSO (Usar HORA LOCAL)
         # ===========================================================
@@ -583,6 +1304,61 @@ def fechar_caixa():
 #           FIM DA ROTA MODIFICADA (FECHAR CAIXA)
 # =============================================================================
 
+@app.route('/caixa/forcar_fechamento/<int:movimento_id>', methods=['POST'])
+@login_required
+def forcar_fechamento_caixa(movimento_id):
+    """Permite ao administrador fechar um caixa esquecido de outro operador."""
+    if not current_user.is_admin():
+        flash('Acesso não autorizado!', 'danger')
+        return redirect(url_for('vendas'))
+
+    movimento = db.session.get(MovimentoCaixa, movimento_id)
+    if not movimento or movimento.status != 'aberto':
+        flash('Caixa não encontrado ou já fechado.', 'warning')
+        return redirect(url_for('dashboard'))
+
+    momento_fechamento = datetime.now()
+    vendas_periodo = Venda.query.filter(
+        Venda.data_venda >= movimento.data_abertura,
+        Venda.data_venda <= momento_fechamento,
+        Venda.usuario_id == movimento.usuario_id,
+        Venda.status == 'finalizada'
+    ).all()
+    total_dinheiro = sum((venda.valor_dinheiro - venda.troco) for venda in vendas_periodo)
+    saldo_esperado = _money((movimento.saldo_inicial or 0) + total_dinheiro)
+
+    # O admin pode informar o saldo contado; se não informar, usa o esperado
+    saldo_informado = request.form.get('saldo_final')
+    try:
+        saldo_final = _decimal(saldo_informado, 'Saldo Final') if saldo_informado not in (None, '') else saldo_esperado
+        if saldo_final < 0:
+            raise DadosInvalidos('O saldo final não pode ser negativo.')
+        saldo_final = _money(saldo_final)
+    except DadosInvalidos as erro:
+        flash(str(erro), 'danger')
+        return redirect(url_for('dashboard'))
+
+    try:
+        movimento.data_fechamento = momento_fechamento
+        movimento.saldo_final = saldo_final
+        movimento.status = 'fechado'
+        db.session.commit()
+        app.logger.warning(
+            'Admin %s forçou o fechamento do caixa %s do operador %s (esperado %.2f, informado %.2f)',
+            current_user.email, movimento.id, movimento.usuario.nome, saldo_esperado, saldo_final
+        )
+        flash(
+            f'Caixa de {movimento.usuario.nome} fechado pelo administrador. '
+            f'Saldo esperado: R$ {saldo_esperado:.2f} | Informado: R$ {saldo_final:.2f}',
+            'warning'
+        )
+    except Exception as erro:
+        db.session.rollback()
+        app.logger.exception('Erro ao forçar fechamento do caixa %s: %s', movimento_id, erro)
+        flash('Não foi possível fechar o caixa. Tente novamente.', 'danger')
+
+    return redirect(url_for('dashboard'))
+
 
 # =============================================================================
 # ROTAS DO MENU (ADMIN E PDV)
@@ -613,8 +1389,21 @@ def produtos_novo():
         return redirect(url_for('vendas'))
 
     if request.method == 'POST':
-        codigo_barras = request.form.get('codigo_barras')
-        nome = request.form.get('nome')
+        try:
+            codigo_barras = _texto(request.form.get('codigo_barras'), 'Código de Barras', obrigatorio=True, max_len=50)
+            nome = _texto(request.form.get('nome'), 'Nome', obrigatorio=True, max_len=200)
+            preco_venda = _decimal(request.form.get('preco_venda'), 'Preço de Venda')
+            preco_custo = _decimal(request.form.get('preco_custo'), 'Preço de Custo', padrao=0)
+            estoque_atual = _inteiro(request.form.get('estoque_atual'), 'Estoque Atual', padrao=0)
+            estoque_minimo = _inteiro(request.form.get('estoque_minimo'), 'Estoque Mínimo', padrao=0)
+
+            if preco_venda < 0 or preco_custo < 0:
+                raise DadosInvalidos('Os preços não podem ser negativos.')
+            if estoque_atual < 0 or estoque_minimo < 0:
+                raise DadosInvalidos('Os estoques não podem ser negativos.')
+        except DadosInvalidos as erro:
+            flash(str(erro), 'danger')
+            return render_template('produto_form.html', produto=request.form)
         
         # Verifica se o código de barras já existe
         if Produto.query.filter_by(codigo_barras=codigo_barras).first():
@@ -626,11 +1415,11 @@ def produtos_novo():
             codigo_barras=codigo_barras,
             nome=nome,
             descricao=request.form.get('descricao'),
-            preco_venda=float(request.form.get('preco_venda', 0)),
-            preco_custo=float(request.form.get('preco_custo', 0)),
+            preco_venda=_money(preco_venda),
+            preco_custo=_money(preco_custo),
             categoria=request.form.get('categoria'),
-            estoque_atual=int(request.form.get('estoque_atual', 0)),
-            estoque_minimo=int(request.form.get('estoque_minimo', 0)),
+            estoque_atual=estoque_atual,
+            estoque_minimo=estoque_minimo,
             ativo=True
             # O model usará datetime.now() para data_criacao
         )
@@ -646,20 +1435,26 @@ def produtos_novo():
                 novo_produto.imagem_url = os.path.join(app.config['UPLOAD_FOLDER_REL'], filename).replace("\\", "/")
         # -----------------------------------
         
-        db.session.add(novo_produto)
-        db.session.commit()
-        
-        # Registra entrada inicial se estoque > 0
-        if novo_produto.estoque_atual > 0:
-            movimento = MovimentoEstoque(
-                produto_id=novo_produto.id,
-                quantidade=novo_produto.estoque_atual,
-                tipo_movimento='entrada',
-                usuario_id=current_user.id,
-                observacao='Cadastro inicial'
-            )
-            db.session.add(movimento)
+        try:
+            db.session.add(novo_produto)
+            db.session.flush()
+
+            # Registra entrada inicial se estoque > 0
+            if novo_produto.estoque_atual > 0:
+                db.session.add(MovimentoEstoque(
+                    produto_id=novo_produto.id,
+                    quantidade=novo_produto.estoque_atual,
+                    tipo_movimento='entrada',
+                    usuario_id=current_user.id,
+                    observacao='Cadastro inicial'
+                ))
+
             db.session.commit()
+        except Exception as erro:
+            db.session.rollback()
+            app.logger.exception('Erro ao cadastrar produto: %s', erro)
+            flash('Não foi possível cadastrar o produto. Verifique os dados e tente novamente.', 'danger')
+            return render_template('produto_form.html', produto=request.form)
             
         flash('Produto criado com sucesso!', 'success')
         return redirect(url_for('produtos'))
@@ -683,8 +1478,22 @@ def produtos_editar(id):
 
     if request.method == 'POST':
         # Pega os dados do formulário
-        codigo_barras_novo = request.form.get('codigo_barras')
-        
+        try:
+            codigo_barras_novo = _texto(request.form.get('codigo_barras'), 'Código de Barras', obrigatorio=True, max_len=50)
+            nome_novo = _texto(request.form.get('nome'), 'Nome', obrigatorio=True, max_len=200)
+            preco_venda = _decimal(request.form.get('preco_venda'), 'Preço de Venda')
+            preco_custo = _decimal(request.form.get('preco_custo'), 'Preço de Custo', padrao=0)
+            novo_estoque = _inteiro(request.form.get('estoque_atual'), 'Estoque Atual', padrao=0)
+            estoque_minimo = _inteiro(request.form.get('estoque_minimo'), 'Estoque Mínimo', padrao=0)
+
+            if preco_venda < 0 or preco_custo < 0:
+                raise DadosInvalidos('Os preços não podem ser negativos.')
+            if novo_estoque < 0 or estoque_minimo < 0:
+                raise DadosInvalidos('Os estoques não podem ser negativos.')
+        except DadosInvalidos as erro:
+            flash(str(erro), 'danger')
+            return render_template('produto_form.html', produto=produto)
+
         # Salva estoque antigo antes de modificar
         estoque_antigo = produto.estoque_atual
         
@@ -694,43 +1503,57 @@ def produtos_editar(id):
              return render_template('produto_form.html', produto=produto)
 
         produto.codigo_barras = codigo_barras_novo
-        produto.nome = request.form.get('nome')
+        produto.nome = nome_novo
         produto.descricao = request.form.get('descricao')
-        produto.preco_venda = float(request.form.get('preco_venda', 0))
-        produto.preco_custo = float(request.form.get('preco_custo', 0))
+        produto.preco_venda = _money(preco_venda)
+        produto.preco_custo = _money(preco_custo)
         produto.categoria = request.form.get('categoria')
-        produto.estoque_atual = int(request.form.get('estoque_atual', 0))
-        produto.estoque_minimo = int(request.form.get('estoque_minimo', 0))
+        produto.estoque_atual = novo_estoque
+        produto.estoque_minimo = estoque_minimo
         # O model usará datetime.now() para data_atualizacao (onupdate)
 
         # --- Lógica de Upload da Imagem ---
         if 'imagem' in request.files:
             file = request.files['imagem']
             if file and file.filename != '' and allowed_file(file.filename):
-                # (Opcional: deletar a imagem antiga)
-                
+                imagem_antiga = produto.imagem_url
+
                 filename = secure_filename(f"{produto.codigo_barras}_{file.filename}")
                 file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
                 file.save(file_path)
                 produto.imagem_url = os.path.join(app.config['UPLOAD_FOLDER_REL'], filename).replace("\\", "/")
+
+                # Remove a imagem antiga para não acumular arquivos órfãos
+                if imagem_antiga and imagem_antiga.startswith(UPLOAD_FOLDER_REL):
+                    caminho_antigo = os.path.join(app.root_path, imagem_antiga)
+                    if os.path.abspath(caminho_antigo) != os.path.abspath(file_path):
+                        try:
+                            if os.path.exists(caminho_antigo):
+                                os.remove(caminho_antigo)
+                        except OSError:
+                            pass
         # -----------------------------------
 
-        db.session.commit()
-        
-        # Verifica se houve alteração no estoque
-        novo_estoque = int(request.form.get('estoque_atual', 0))
-        if novo_estoque != estoque_antigo:
-            diferenca = novo_estoque - estoque_antigo
-            tipo = 'entrada' if diferenca > 0 else 'saida'
-            movimento = MovimentoEstoque(
-                produto_id=produto.id,
-                quantidade=abs(diferenca),
-                tipo_movimento=tipo,
-                usuario_id=current_user.id,
-                observacao='Ajuste manual de estoque'
-            )
-            db.session.add(movimento)
+        try:
+            db.session.flush()
+
+            # Verifica se houve alteração no estoque
+            if novo_estoque != estoque_antigo:
+                diferenca = novo_estoque - estoque_antigo
+                db.session.add(MovimentoEstoque(
+                    produto_id=produto.id,
+                    quantidade=abs(diferenca),
+                    tipo_movimento='entrada' if diferenca > 0 else 'saida',
+                    usuario_id=current_user.id,
+                    observacao='Ajuste manual de estoque'
+                ))
+
             db.session.commit()
+        except Exception as erro:
+            db.session.rollback()
+            app.logger.exception('Erro ao editar produto %s: %s', id, erro)
+            flash('Não foi possível atualizar o produto. Tente novamente.', 'danger')
+            return render_template('produto_form.html', produto=produto)
 
         flash('Produto atualizado com sucesso!', 'success')
         return redirect(url_for('produtos'))
@@ -789,70 +1612,116 @@ def produtos_importar():
             return redirect(request.url)
 
         # Verifica a extensão
-        if file and file.filename.endswith('.xlsx'):
+        if file and file.filename.lower().endswith('.xlsx'):
             try:
                 df = pd.read_excel(file)
+
+                if len(df) > 5000:
+                    flash('A planilha possui mais de 5.000 linhas. Divida o arquivo antes de importar.', 'danger')
+                    return redirect(url_for('produtos_importar'))
 
                 # Verifica as colunas obrigatórias
                 colunas_necessarias = ['codigo_barras', 'nome', 'preco_venda', 'preco_custo']
                 if not all(col in df.columns for col in colunas_necessarias):
-                    flash(f'Arquivo faltando colunas obrigatórias. Verifique o cabeçalho.', 'danger')
+                    flash('Arquivo faltando colunas obrigatórias. Verifique o cabeçalho.', 'danger')
                     return redirect(url_for('produtos_importar'))
 
                 sucessos = 0
                 erros_existentes = 0
                 pulados_vazios = 0
-                
+                erros_linhas = []
+                codigos_no_arquivo = set()
+
                 # Itera sobre o DataFrame
                 for index, row in df.iterrows():
-                    cod_barras = str(row['codigo_barras'])
-                    
-                    # Pula linha se o código de barras for vazio ou NaN
-                    if not cod_barras or pd.isna(cod_barras) or cod_barras.lower() == 'nan':
+                    linha = int(index) + 2
+                    cod_barras = _normalizar_codigo_barras(row.get('codigo_barras'))
+
+                    # Pula linha se o código de barras for vazio
+                    if not cod_barras:
                         pulados_vazios += 1
                         continue
 
+                    if cod_barras in codigos_no_arquivo:
+                        erros_linhas.append(f'linha {linha}: código {cod_barras} duplicado no arquivo')
+                        continue
+                    codigos_no_arquivo.add(cod_barras)
+
                     # Verifica se o produto já existe
-                    produto_existente = Produto.query.filter_by(codigo_barras=cod_barras).first()
-                    if produto_existente:
+                    if Produto.query.filter_by(codigo_barras=cod_barras).first():
                         erros_existentes += 1
-                        continue # Pula se o código de barras já existe
+                        continue
 
-                    # Cria o novo produto
-                    novo_produto = Produto(
-                        codigo_barras=cod_barras,
-                        nome=str(row['nome']),
-                        preco_venda=float(row['preco_venda']),
-                        preco_custo=float(row['preco_custo']),
-                        # Colunas opcionais (com valores padrão se não existirem)
-                        estoque_atual=int(row.get('estoque_atual', 0) or 0),
-                        estoque_minimo=int(row.get('estoque_minimo', 0) or 0),
-                        descricao=str(row.get('descricao', '')) if pd.notna(row.get('descricao')) else '',
-                        categoria=str(row.get('categoria', '')) if pd.notna(row.get('categoria')) else '',
-                        ativo=True
-                    )
-                    db.session.add(novo_produto)
-                    db.session.flush() # Necessário para gerar o ID antes do commit
-                    if novo_produto.estoque_atual > 0:
-                        mov = MovimentoEstoque(
-                            produto_id=novo_produto.id,
-                            quantidade=novo_produto.estoque_atual,
-                            tipo_movimento='entrada',
-                            usuario_id=current_user.id,
-                            observacao='Importação por lote'
-                        )
-                        db.session.add(mov)
+                    try:
+                        # Cada linha usa um SAVEPOINT: uma linha inválida não
+                        # desfaz as linhas já importadas.
+                        with db.session.begin_nested():
+                            nome = _texto(row.get('nome'), 'Nome', obrigatorio=True, max_len=200)
+                            preco_venda = _decimal(row.get('preco_venda'), 'Preço de Venda')
+                            preco_custo = _decimal(row.get('preco_custo'), 'Preço de Custo', padrao=0)
+                            estoque_atual = _inteiro(row.get('estoque_atual'), 'Estoque Atual', padrao=0)
+                            estoque_minimo = _inteiro(row.get('estoque_minimo'), 'Estoque Mínimo', padrao=0)
 
-                    sucessos += 1
-                
-                # Se o loop terminar sem erros, commita tudo
+                            if preco_venda < 0 or preco_custo < 0:
+                                raise DadosInvalidos('preços negativos não são permitidos')
+                            if estoque_atual < 0 or estoque_minimo < 0:
+                                raise DadosInvalidos('estoques negativos não são permitidos')
+
+                            descricao = '' if pd.isna(row.get('descricao')) else str(row.get('descricao')).strip()
+                            categoria = '' if pd.isna(row.get('categoria')) else str(row.get('categoria')).strip()
+
+                            novo_produto = Produto(
+                                codigo_barras=cod_barras,
+                                nome=nome,
+                                preco_venda=_money(preco_venda),
+                                preco_custo=_money(preco_custo),
+                                estoque_atual=estoque_atual,
+                                estoque_minimo=estoque_minimo,
+                                descricao=descricao,
+                                categoria=categoria,
+                                ativo=True
+                            )
+                            db.session.add(novo_produto)
+                            db.session.flush()  # Gera o ID antes do commit
+
+                            if novo_produto.estoque_atual > 0:
+                                db.session.add(MovimentoEstoque(
+                                    produto_id=novo_produto.id,
+                                    quantidade=novo_produto.estoque_atual,
+                                    tipo_movimento='entrada',
+                                    usuario_id=current_user.id,
+                                    observacao='Importação por lote'
+                                ))
+
+                        sucessos += 1
+                    except (DadosInvalidos, ValueError, TypeError) as erro:
+                        erros_linhas.append(f'linha {linha}: {erro}')
+                    except Exception as erro:
+                        erros_linhas.append(f'linha {linha}: erro inesperado ({erro})')
+
+                # Commita todas as linhas válidas
                 db.session.commit()
-                flash(f'Importação concluída: {sucessos} produtos cadastrados, {erros_existentes} já existiam, {pulados_vazios} linhas puladas (cód. barras vazio).', 'success')
+
+                mensagem = (
+                    f'Importação concluída: {sucessos} produtos cadastrados, '
+                    f'{erros_existentes} já existiam, '
+                    f'{pulados_vazios} linhas sem código e '
+                    f'{len(erros_linhas)} linhas com erro.'
+                )
+                flash(mensagem, 'success' if not erros_linhas else 'warning')
+
+                if erros_linhas:
+                    detalhe = '; '.join(erros_linhas[:10])
+                    if len(erros_linhas) > 10:
+                        detalhe += f' ... (+{len(erros_linhas) - 10} erros)'
+                    flash(f'Detalhes dos erros: {detalhe}', 'danger')
+
                 return redirect(url_for('produtos'))
 
             except Exception as e:
                 db.session.rollback()
-                flash(f'Erro ao processar o arquivo: {e}. Verifique se as colunas e os tipos de dados (ex: números) estão corretos.', 'danger')
+                app.logger.exception('Erro ao importar planilha: %s', e)
+                flash(f'Erro ao processar o arquivo: {e}. Verifique as colunas e os tipos de dados.', 'danger')
                 return redirect(url_for('produtos_importar'))
 
         else:
@@ -890,22 +1759,30 @@ def usuarios_novo():
         return redirect(url_for('vendas'))
 
     if request.method == 'POST':
-        nome = request.form.get('nome')
-        email = request.form.get('email')
-        senha = request.form.get('senha')
-        perfil = request.form.get('perfil')
+        try:
+            nome = _texto(request.form.get('nome'), 'Nome', obrigatorio=True, max_len=100)
+            email = _email_valido(request.form.get('email'))
+            senha = request.form.get('senha') or ''
+            perfil = _texto(request.form.get('perfil'), 'Perfil', obrigatorio=True)
+
+            if perfil not in ('admin', 'caixa'):
+                raise DadosInvalidos('Perfil inválido. Escolha "Administrador" ou "Caixa".')
+            if not senha:
+                raise DadosInvalidos('A senha é obrigatória para novos usuários.')
+            if len(senha) < 6:
+                raise DadosInvalidos('A senha deve ter pelo menos 6 caracteres.')
+        except DadosInvalidos as erro:
+            flash(str(erro), 'danger')
+            return render_template('usuario_form.htm',
+                                   nome=request.form.get('nome'),
+                                   email=request.form.get('email'),
+                                   perfil=request.form.get('perfil'))
 
         # Verifica se o email já existe
         if Usuario.query.filter_by(email=email).first():
             flash('Este email já está cadastrado.', 'danger')
             return render_template('usuario_form.htm', 
                                  nome=nome, email=email, perfil=perfil)
-        
-        # Validação de senha
-        if not senha:
-             flash('A senha é obrigatória para novos usuários.', 'danger')
-             return render_template('usuario_form.htm', 
-                                  nome=nome, email=email, perfil=perfil)
 
         novo_usuario = Usuario(
             nome=nome,
@@ -916,8 +1793,14 @@ def usuarios_novo():
         )
         novo_usuario.set_senha(senha)
         
-        db.session.add(novo_usuario)
-        db.session.commit()
+        try:
+            db.session.add(novo_usuario)
+            db.session.commit()
+        except Exception as erro:
+            db.session.rollback()
+            app.logger.exception('Erro ao criar usuário: %s', erro)
+            flash('Não foi possível criar o usuário. Tente novamente.', 'danger')
+            return render_template('usuario_form.htm', nome=nome, email=email, perfil=perfil)
         
         flash('Usuário criado com sucesso!', 'success')
         return redirect(url_for('usuarios'))
@@ -941,10 +1824,24 @@ def usuarios_editar(id):
 
     if request.method == 'POST':
         # Pega os dados do formulário
-        usuario.nome = request.form.get('nome')
-        email_novo = request.form.get('email')
-        usuario.perfil = request.form.get('perfil')
-        senha = request.form.get('senha')
+        try:
+            nome_novo = _texto(request.form.get('nome'), 'Nome', obrigatorio=True, max_len=100)
+            email_novo = _email_valido(request.form.get('email'))
+            perfil_novo = _texto(request.form.get('perfil'), 'Perfil', obrigatorio=True)
+            senha = request.form.get('senha') or ''
+
+            if perfil_novo not in ('admin', 'caixa'):
+                raise DadosInvalidos('Perfil inválido. Escolha "Administrador" ou "Caixa".')
+            if senha and len(senha) < 6:
+                raise DadosInvalidos('A nova senha deve ter pelo menos 6 caracteres.')
+            # Impede que o admin logado retire o próprio acesso administrativo
+            if usuario.id == current_user.id and perfil_novo != 'admin':
+                raise DadosInvalidos('Você não pode remover seu próprio perfil de administrador.')
+        except DadosInvalidos as erro:
+            flash(str(erro), 'danger')
+            return render_template('usuario_form.htm', usuario=usuario)
+
+        usuario.nome = nome_novo
         
         # Verifica se o email foi alterado e se o novo email já existe
         if email_novo != usuario.email and Usuario.query.filter_by(email=email_novo).first():
@@ -952,6 +1849,7 @@ def usuarios_editar(id):
              return render_template('usuario_form.htm', usuario=usuario)
 
         usuario.email = email_novo
+        usuario.perfil = perfil_novo
 
         # Atualiza a senha APENAS se o campo não estiver vazio
         if senha:
@@ -960,7 +1858,14 @@ def usuarios_editar(id):
         else:
             flash('Usuário atualizado com sucesso (senha mantida)!', 'success')
 
-        db.session.commit()
+        try:
+            db.session.commit()
+        except Exception as erro:
+            db.session.rollback()
+            app.logger.exception('Erro ao editar usuário %s: %s', id, erro)
+            flash('Não foi possível atualizar o usuário. Tente novamente.', 'danger')
+            return render_template('usuario_form.htm', usuario=usuario)
+
         return redirect(url_for('usuarios'))
 
     # Método GET: exibe o formulário preenchido com dados do usuário
@@ -1033,7 +1938,7 @@ def relatorios():
     caixa_selecionado = 0
     try:
         caixa_selecionado = int(caixa_id_str)
-    except ValueError:
+    except (TypeError, ValueError):
         caixa_selecionado = 0 # Volta para "Todos" se o valor for inválido
 
     # --- Lógica de Filtro de Forma de Pagamento ---
@@ -1342,6 +2247,11 @@ def cupom_orcamento(orcamento_id):
     if orcamento.status != 'orcamento':
         flash('Este registro não é um orçamento.', 'warning')
         return redirect(url_for('vendas'))
+
+    # Apenas o admin ou o operador que criou o orçamento pode visualizá-lo
+    if not current_user.is_admin() and orcamento.usuario_id != current_user.id:
+        flash('Acesso não autorizado a este orçamento.', 'danger')
+        return redirect(url_for('vendas'))
     
     return render_template('orcamento.html', orcamento=orcamento)
 
@@ -1364,7 +2274,10 @@ def exportar_relatorio():
     data_inicio_str = request.args.get('inicio')
     data_fim_str = request.args.get('fim')
     caixa_id_str = request.args.get('caixa_id', '0')
-    caixa_selecionado = int(caixa_id_str)
+    try:
+        caixa_selecionado = int(caixa_id_str)
+    except (TypeError, ValueError):
+        caixa_selecionado = 0
     forma_pgto_selecionada = request.args.get('forma_pgto', 'todos')
 
     # ===========================================================
@@ -1587,7 +2500,10 @@ def limpar_orcamentos_vencidos():
         orc.status = 'cancelada'
     
     if vencidos:
-        db.session.commit()
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
 
 @app.route('/api/orcamentos_pendentes')
 @login_required
@@ -1599,7 +2515,12 @@ def api_orcamentos_pendentes():
         
     limpar_orcamentos_vencidos()
     
-    pendentes = Venda.query.filter_by(status='orcamento').order_by(Venda.data_venda.desc()).limit(50).all()
+    query = Venda.query.filter_by(status='orcamento')
+    # Operadores enxergam apenas os próprios orçamentos; admin vê todos
+    if not current_user.is_admin():
+        query = query.filter(Venda.usuario_id == current_user.id)
+
+    pendentes = query.order_by(Venda.data_venda.desc()).limit(50).all()
     
     resultados = []
     for p in pendentes:
@@ -1623,6 +2544,10 @@ def api_carregar_orcamento(id):
     orcamento = db.session.get(Venda, id)
     if not orcamento or orcamento.status != 'orcamento':
         return jsonify({'error': 'Orçamento não encontrado ou inativo.'}), 404
+
+    # Operadores só podem carregar os próprios orçamentos
+    if not current_user.is_admin() and orcamento.usuario_id != current_user.id:
+        return jsonify({'error': 'Acesso não autorizado a este orçamento.'}), 403
         
     itens_json = []
     for item in orcamento.itens:
@@ -1631,7 +2556,8 @@ def api_carregar_orcamento(id):
             'nome': item.produto.nome,
             'preco_venda': item.preco_unitario,
             'quantidade': item.quantidade,
-            'subtotal': item.subtotal
+            'subtotal': item.subtotal,
+            'estoque_atual': item.produto.estoque_atual
         })
         
     return jsonify({
@@ -1642,6 +2568,329 @@ def api_carregar_orcamento(id):
 # =============================================================================
 #           FIM DA NOVA ROTA (LISTAR/CARREGAR ORÇAMENTOS)
 # =============================================================================
+
+def _preparar_itens_venda(itens_json):
+    """Valida os itens do carrinho e devolve [(Produto, quantidade), ...]."""
+    if not isinstance(itens_json, list) or not itens_json:
+        raise DadosInvalidos('Carrinho vazio.')
+    if len(itens_json) > 200:
+        raise DadosInvalidos('Carrinho com itens demais.')
+
+    quantidades = {}
+    for item in itens_json:
+        if not isinstance(item, dict):
+            raise DadosInvalidos('Item do carrinho inválido.')
+        try:
+            produto_id = int(item.get('id'))
+            quantidade = int(item.get('quantidade'))
+        except (TypeError, ValueError):
+            raise DadosInvalidos('Produto ou quantidade inválidos no carrinho.')
+        if quantidade <= 0:
+            raise DadosInvalidos('A quantidade de cada item deve ser maior que zero.')
+        if quantidade > 9999:
+            raise DadosInvalidos('Quantidade acima do limite permitido.')
+        quantidades[produto_id] = quantidades.get(produto_id, 0) + quantidade
+
+    preparados = []
+    for produto_id, quantidade in quantidades.items():
+        if quantidade > 9999:
+            raise DadosInvalidos('Quantidade acima do limite permitido.')
+        produto = db.session.get(Produto, produto_id)
+        if not produto or not produto.ativo:
+            raise DadosInvalidos(f'Produto ID {produto_id} não encontrado ou inativo.')
+        preparados.append((produto, quantidade))
+    return preparados
+
+
+# =============================================================================
+#           PIX ONLINE - ROTAS DE CRIAÇÃO, CONSULTA E WEBHOOK
+# =============================================================================
+
+@app.route('/api/pix/criar', methods=['POST'])
+@login_required
+def api_pix_criar():
+    """
+    Cria uma cobrança PIX no Mercado Pago e devolve o QR Code.
+
+    A venda NÃO é gravada aqui: o carrinho fica reservado em PagamentoPix e a
+    venda só é criada quando o Mercado Pago confirmar o pagamento.
+    """
+    caixa_aberto, _movimento = get_caixa_aberto()
+    if not caixa_aberto:
+        return jsonify({'error': 'Caixa está fechado!'}), 403
+
+    if not _pix_online_ativo():
+        return jsonify({
+            'error': 'PIX online não está ativado. Configure o Mercado Pago em Configurações.'
+        }), 400
+
+    dados = request.get_json(silent=True) or {}
+    referencia = None
+    try:
+        itens = _preparar_itens_venda(dados.get('itens'))
+
+        valor_total = 0.0
+        itens_salvar = []
+        for produto, quantidade in itens:
+            if produto.estoque_atual < quantidade:
+                raise DadosInvalidos(f'Estoque insuficiente para {produto.nome}.')
+            preco = _money(produto.preco_venda)
+            valor_total = _money(valor_total + _money(preco * quantidade))
+            itens_salvar.append({'id': produto.id, 'quantidade': quantidade})
+
+        if valor_total <= 0:
+            raise DadosInvalidos('O total da venda deve ser maior que zero.')
+
+        # Orçamento de origem só é aceito se existir e pertencer ao operador.
+        orcamento_id = _id_orcamento_origem(dados.get('orcamento_origem_id'))
+        if orcamento_id:
+            orcamento = db.session.get(Venda, orcamento_id)
+            if (not orcamento or orcamento.status != 'orcamento'
+                    or (not current_user.is_admin()
+                        and orcamento.usuario_id != current_user.id)):
+                orcamento_id = None
+
+        expiracao_iso, minutos = _mp_expiracao_pix()
+        referencia = f'PIX{int(datetime.now().timestamp())}{secrets.token_hex(3).upper()}'
+
+        pagamento = PagamentoPix(
+            referencia=referencia,
+            usuario_id=current_user.id,
+            valor_total=valor_total,
+            itens_json=json.dumps(itens_salvar),
+            orcamento_origem_id=orcamento_id,
+            status_mp='criando',
+            expira_em=datetime.now() + timedelta(minutes=minutos)
+        )
+        db.session.add(pagamento)
+        db.session.commit()
+
+        corpo = {
+            'type': 'online',
+            'total_amount': f'{valor_total:.2f}',
+            'external_reference': referencia,
+            'processing_mode': 'automatic',
+            'transactions': {
+                'payments': [{
+                    'amount': f'{valor_total:.2f}',
+                    'payment_method': {'id': 'pix', 'type': 'bank_transfer'},
+                    'expiration_time': expiracao_iso,
+                }]
+            },
+            'payer': {'email': _mp_payer_email()},
+        }
+
+        order = _mp_requisicao(
+            'POST', '/v1/orders', corpo, chave_idempotencia=referencia
+        )
+        info = _mp_extrair_pagamento(order)
+        _pix_atualizar_registro(pagamento, info)
+        # Persiste os dados do Mercado Pago antes de finalizar, para que uma
+        # eventual falha de estoque não perca a referência da cobrança.
+        db.session.commit()
+
+        if info.get('status') in PIX_STATUS_APROVADO:
+            venda = _pix_finalizar_venda(pagamento)
+            return jsonify(_pix_resposta(pagamento, venda))
+
+        return jsonify(_pix_resposta(pagamento))
+
+    except DadosInvalidos as erro:
+        db.session.rollback()
+        if referencia:
+            registro = PagamentoPix.query.filter_by(referencia=referencia).first()
+            if registro and registro.order_id and not registro.venda_id:
+                registro.status_mp = 'pago_sem_estoque'
+                registro.status_detalhe = 'stock_error'
+                registro.erro = str(erro)[:255]
+                db.session.commit()
+        return jsonify({'error': str(erro)}), 400
+    except FalhaPix as erro:
+        db.session.rollback()
+        if referencia:
+            registro = PagamentoPix.query.filter_by(referencia=referencia).first()
+            if registro and not registro.venda_id:
+                registro.status_mp = 'erro'
+                registro.status_detalhe = 'create_error'
+                registro.erro = str(erro)[:255]
+                db.session.commit()
+        return jsonify({'error': str(erro)}), 502
+    except Exception as erro:
+        db.session.rollback()
+        app.logger.exception('Erro ao criar cobrança PIX: %s', erro)
+        return jsonify({'error': 'Erro ao gerar a cobrança PIX.'}), 500
+
+
+@app.route('/api/pix/<referencia>/status')
+@login_required
+def api_pix_status(referencia):
+    """Consulta o status da cobrança e finaliza a venda quando aprovada."""
+    pagamento = PagamentoPix.query.filter_by(referencia=referencia).first()
+    if not pagamento or (not current_user.is_admin()
+                         and pagamento.usuario_id != current_user.id):
+        return jsonify({'error': 'Cobrança PIX não encontrada.'}), 404
+
+    if pagamento.venda_id:
+        venda = db.session.get(Venda, pagamento.venda_id)
+        return jsonify(_pix_resposta(pagamento, venda))
+
+    if pagamento.status_mp == 'pago_sem_estoque':
+        return jsonify({
+            'referencia': pagamento.referencia,
+            'status': 'pago_sem_estoque',
+            'pago': False,
+            'erro': pagamento.erro or 'PIX pago, mas a venda não pôde ser registrada.'
+        }), 409
+
+    if pagamento.status_mp in PIX_STATUS_ENCERRADO:
+        return jsonify(_pix_resposta(pagamento))
+
+    if not pagamento.order_id:
+        if pagamento.status_mp == 'erro':
+            return jsonify({'error': pagamento.erro or 'Falha ao gerar a cobrança PIX.'}), 409
+        return jsonify(_pix_resposta(pagamento))
+
+    try:
+        order = _mp_requisicao('GET', f'/v1/orders/{pagamento.order_id}')
+        info = _mp_extrair_pagamento(order)
+        _pix_atualizar_registro(pagamento, info)
+
+        if (info.get('status') in PIX_STATUS_APROVADO
+                or info.get('payment_status') in PIX_STATUS_APROVADO):
+            venda = _pix_finalizar_venda(pagamento)
+            return jsonify(_pix_resposta(pagamento, venda))
+
+        db.session.commit()
+        return jsonify(_pix_resposta(pagamento))
+
+    except DadosInvalidos as erro:
+        db.session.rollback()
+        app.logger.error('PIX %s aprovado sem venda: %s', referencia, erro)
+        registro = PagamentoPix.query.filter_by(referencia=referencia).first()
+        if registro and not registro.venda_id:
+            registro.status_mp = 'pago_sem_estoque'
+            registro.status_detalhe = 'stock_error'
+            registro.erro = str(erro)[:255]
+            db.session.commit()
+        return jsonify({
+            'referencia': referencia,
+            'status': 'pago_sem_estoque',
+            'pago': False,
+            'erro': str(erro)
+        }), 409
+    except FalhaPix as erro:
+        db.session.rollback()
+        return jsonify({
+            'error': str(erro),
+            'referencia': referencia,
+            'status': 'indisponivel'
+        }), 502
+
+
+@app.route('/api/pix/<referencia>/cancelar', methods=['POST'])
+@login_required
+def api_pix_cancelar(referencia):
+    """Cancela uma cobrança PIX que ainda não foi paga."""
+    pagamento = PagamentoPix.query.filter_by(referencia=referencia).first()
+    if not pagamento or (not current_user.is_admin()
+                         and pagamento.usuario_id != current_user.id):
+        return jsonify({'error': 'Cobrança PIX não encontrada.'}), 404
+
+    if pagamento.venda_id:
+        return jsonify({'error': 'Este PIX já foi pago e a venda já foi registrada.'}), 409
+
+    if pagamento.status_mp in ('processed', 'pago_sem_estoque'):
+        return jsonify({
+            'error': 'Este PIX já foi pago. Para devolver o valor, faça um estorno no Mercado Pago.'
+        }), 409
+
+    if pagamento.order_id and pagamento.status_mp not in PIX_STATUS_ENCERRADO:
+        try:
+            order = _mp_requisicao('POST', f'/v1/orders/{pagamento.order_id}/cancel', corpo={})
+            info = _mp_extrair_pagamento(order)
+            _pix_atualizar_registro(pagamento, info)
+            if (info.get('status') in PIX_STATUS_APROVADO
+                    or info.get('payment_status') in PIX_STATUS_APROVADO):
+                venda = _pix_finalizar_venda(pagamento)
+                return jsonify({
+                    'error': 'O pagamento foi aprovado antes do cancelamento; a venda foi registrada.',
+                    'venda_id': venda.id
+                }), 409
+        except DadosInvalidos as erro:
+            db.session.rollback()
+            registro = PagamentoPix.query.filter_by(referencia=referencia).first()
+            if registro and registro.order_id and not registro.venda_id:
+                registro.status_mp = 'pago_sem_estoque'
+                registro.status_detalhe = 'stock_error'
+                registro.erro = str(erro)[:255]
+                db.session.commit()
+            return jsonify({'error': str(erro)}), 409
+        except FalhaPix as erro:
+            db.session.rollback()
+            return jsonify({'error': str(erro)}), 502
+
+    pagamento.status_mp = 'canceled'
+    pagamento.status_detalhe = 'canceled'
+    pagamento.qr_code = None
+    pagamento.qr_code_base64 = None
+    db.session.commit()
+    return jsonify({'success': True, 'status': 'canceled'})
+
+
+@app.route('/webhooks/mercadopago', methods=['POST'])
+def webhook_mercadopago():
+    """
+    Recebe notificações do Mercado Pago (evento "Order").
+
+    O polling do PDV já confirma o pagamento; o webhook é um caminho extra
+    para quando o servidor tiver uma URL pública/HTTPS configurada.
+    """
+    if not _validar_assinatura_webhook():
+        return jsonify({'error': 'Assinatura inválida.'}), 401
+
+    corpo = request.get_json(silent=True) or {}
+    tipo = corpo.get('type') or request.args.get('type')
+    if tipo != 'order':
+        return jsonify({'ok': True})
+
+    order_id = ((corpo.get('data') or {}).get('id')
+                or request.args.get('data.id')
+                or request.args.get('data_id'))
+    if not order_id:
+        return jsonify({'ok': True})
+
+    pagamento = PagamentoPix.query.filter_by(order_id=str(order_id)).first()
+    if not pagamento:
+        return jsonify({'ok': True})
+    if pagamento.venda_id or pagamento.status_mp in PIX_STATUS_ENCERRADO:
+        return jsonify({'ok': True})
+
+    try:
+        order = _mp_requisicao('GET', f'/v1/orders/{order_id}')
+        info = _mp_extrair_pagamento(order)
+        _pix_atualizar_registro(pagamento, info)
+
+        if (info.get('status') in PIX_STATUS_APROVADO
+                or info.get('payment_status') in PIX_STATUS_APROVADO):
+            _pix_finalizar_venda(pagamento)
+        else:
+            db.session.commit()
+    except DadosInvalidos as erro:
+        db.session.rollback()
+        app.logger.error('Webhook PIX %s aprovado sem venda: %s', order_id, erro)
+        registro = PagamentoPix.query.filter_by(order_id=str(order_id)).first()
+        if registro and not registro.venda_id:
+            registro.status_mp = 'pago_sem_estoque'
+            registro.status_detalhe = 'stock_error'
+            registro.erro = str(erro)[:255]
+            db.session.commit()
+    except FalhaPix as erro:
+        db.session.rollback()
+        app.logger.warning('Webhook PIX %s falhou: %s', order_id, erro)
+        return jsonify({'error': str(erro)}), 500
+
+    return jsonify({'ok': True})
+
 
 @app.route('/vendas/finalizar', methods=['POST'])
 @login_required
@@ -1655,127 +2904,142 @@ def finalizar_venda():
     if not caixa_aberto:
         return jsonify({'error': 'Caixa está fechado!'}), 403
 
-    # Pega os dados enviados pelo JavaScript
-    data = request.get_json()
-    
-    if not data or 'itens' not in data or not data['itens']:
-        return jsonify({'error': 'Carrinho vazio'}), 400
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({'error': 'Dados da venda inválidos.'}), 400
 
     try:
-        # Inicia a transação
-        
-        valor_total_venda = 0
+        itens = _preparar_itens_venda(data.get('itens'))
+
+        forma_pagamento = data.get('forma_pagamento')
+        if forma_pagamento not in ('dinheiro', 'cartao', 'pix', 'multiplo'):
+            raise DadosInvalidos('Forma de pagamento inválida.')
+
+        # O total é calculado no servidor, com os preços atuais do banco.
+        # Os preços enviados pelo navegador são ignorados.
+        valor_total_venda = 0.0
         itens_venda_db = []
-        
-        # ===========================================================
-        #           CORREÇÃO DE FUSO (Usar HORA LOCAL)
-        # ===========================================================
-        # Gera o número da venda (usando timestamp LOCAL para consistência)
-        numero_venda = f"V{int(datetime.now().timestamp())}" # CORRIGIDO (era utcnow)
-        # ===========================================================
-        
-        # --- INÍCIO DA CORREÇÃO (NoneType para float) ---
-        # Pega o valor_pago do JSON
-        valor_pago_json = data.get('valor_pago')
-        # Garante que não seja NoneType antes de converter. Se for None, usa 0.
-        valor_pago_float = float(valor_pago_json or 0)
-
-        # Cria a Venda principal (o model usará datetime.now() por padrão)
-        nova_venda = Venda(
-            numero_venda=numero_venda,
-            valor_total=0, # Será calculado
-            valor_pago=valor_pago_float, # Usa o valor seguro
-            valor_dinheiro=float(data.get('valor_dinheiro', 0) or 0),
-            valor_cartao=float(data.get('valor_cartao', 0) or 0),
-            valor_pix=float(data.get('valor_pix', 0) or 0),
-            forma_pagamento=data.get('forma_pagamento', 'dinheiro'),
-            status='finalizada',
-            usuario_id=current_user.id
-        )
-        # --- FIM DA CORREÇÃO ---
-        
-        # Loop nos itens do carrinho para validar estoque e calcular total
-        for item_json in data['itens']:
-            produto = db.session.get(Produto, item_json['id']) # Usando a nova sintaxe
-            quantidade = int(item_json['quantidade'])
-            
-            if not produto:
-                raise Exception(f'Produto ID {item_json["id"]} não encontrado.')
-                
-            if produto.estoque_atual < quantidade:
-                raise Exception(f'Estoque insuficiente para {produto.nome}. (Disponível: {produto.estoque_atual})')
-
-            # Atualiza estoque
-            produto.estoque_atual -= quantidade
-            
-            # Calcula subtotal
-            preco_unitario = produto.preco_venda
-            subtotal = preco_unitario * quantidade
-            valor_total_venda += subtotal
-            
-            # Cria o ItemVenda
-            novo_item_venda = ItemVenda(
+        for produto, quantidade in itens:
+            preco_unitario = _money(produto.preco_venda)
+            subtotal = _money(preco_unitario * quantidade)
+            valor_total_venda = _money(valor_total_venda + subtotal)
+            itens_venda_db.append(ItemVenda(
                 produto_id=produto.id,
                 quantidade=quantidade,
                 preco_unitario=preco_unitario,
                 subtotal=subtotal
-            )
-            itens_venda_db.append(novo_item_venda)
+            ))
 
-        # Atualiza a Venda principal com os valores corretos
-        nova_venda.valor_total = valor_total_venda
-        
-        # Calcula o troco
-        if nova_venda.forma_pagamento == 'dinheiro':
-            nova_venda.troco = nova_venda.valor_pago - nova_venda.valor_total
-            if nova_venda.troco < 0:
-                 raise Exception('Valor pago em dinheiro é insuficiente.')
-        elif nova_venda.forma_pagamento == 'multiplo':
-            nova_venda.troco = nova_venda.valor_pago - nova_venda.valor_total
-            if nova_venda.troco < 0:
-                 raise Exception('A soma dos múltiplos valores é insuficiente.')
-            if nova_venda.troco > nova_venda.valor_dinheiro:
-                 raise Exception('O troco não pode ser maior que o valor pago em dinheiro.')
+        if valor_total_venda <= 0:
+            raise DadosInvalidos('O total da venda deve ser maior que zero.')
+
+        # --- Validação dos valores de pagamento ---
+        valor_dinheiro = _money(data.get('valor_dinheiro', 0) or 0)
+        valor_cartao = _money(data.get('valor_cartao', 0) or 0)
+        valor_pix = _money(data.get('valor_pix', 0) or 0)
+        valor_pago_informado = _money(data.get('valor_pago', 0) or 0)
+
+        if forma_pagamento == 'dinheiro':
+            valor_dinheiro = valor_pago_informado
+            valor_cartao = 0.0
+            valor_pix = 0.0
+            if valor_dinheiro < valor_total_venda:
+                raise DadosInvalidos('Valor pago em dinheiro é insuficiente.')
+            troco = _money(valor_dinheiro - valor_total_venda)
+            valor_pago = valor_dinheiro
+
+        elif forma_pagamento == 'multiplo':
+            if valor_dinheiro < 0 or valor_cartao < 0 or valor_pix < 0:
+                raise DadosInvalidos('Os valores de pagamento não podem ser negativos.')
+
+            valor_pago = _money(valor_dinheiro + valor_cartao + valor_pix)
+            if abs(valor_pago - valor_pago_informado) > 0.01:
+                raise DadosInvalidos('A soma dos pagamentos não confere com o valor informado.')
+            if valor_pago < valor_total_venda:
+                raise DadosInvalidos('A soma dos múltiplos valores é insuficiente.')
+
+            troco = _money(valor_pago - valor_total_venda)
+            if troco > valor_dinheiro:
+                raise DadosInvalidos('O troco não pode ser maior que o valor pago em dinheiro.')
+
         else:
-            nova_venda.valor_pago = valor_total_venda # Garante que valor pago é o total
-            nova_venda.troco = 0
+            # Cartão e PIX são cobrados exatamente pelo total
+            valor_dinheiro = 0.0
+            valor_cartao = valor_total_venda if forma_pagamento == 'cartao' else 0.0
+            valor_pix = valor_total_venda if forma_pagamento == 'pix' else 0.0
+            valor_pago = valor_total_venda
+            troco = 0.0
 
-        # Adiciona os itens à venda (o backref cuida do venda_id)
+        nova_venda = Venda(
+            numero_venda=_gerar_numero_venda('V'),
+            valor_total=valor_total_venda,
+            valor_pago=_money(valor_pago),
+            troco=_money(troco),
+            valor_dinheiro=_money(valor_dinheiro),
+            valor_cartao=_money(valor_cartao),
+            valor_pix=_money(valor_pix),
+            forma_pagamento=forma_pagamento,
+            status='finalizada',
+            usuario_id=current_user.id
+        )
         nova_venda.itens = itens_venda_db
-        
-        # Verifica se veio de um orçamento existente para conversão
+
+        # --- Baixa atômica de estoque ---
+        # O WHERE com estoque_atual >= quantidade impede que dois PDVs
+        # vendam a mesma última unidade ao mesmo tempo.
+        for produto, quantidade in itens:
+            resultado = db.session.execute(
+                update(Produto)
+                .where(
+                    Produto.id == produto.id,
+                    Produto.ativo.is_(True),
+                    Produto.estoque_atual >= quantidade
+                )
+                .values(estoque_atual=Produto.estoque_atual - quantidade)
+            )
+            if resultado.rowcount != 1:
+                raise DadosInvalidos(f'Estoque insuficiente para {produto.nome}.')
+
+        # Converte orçamento de origem (se houver e pertencer ao operador)
         orcamento_origem_id = data.get('orcamento_origem_id')
         if orcamento_origem_id:
-            orc_origem = db.session.get(Venda, orcamento_origem_id)
-            if orc_origem and orc_origem.status == 'orcamento':
+            try:
+                orc_origem = db.session.get(Venda, int(orcamento_origem_id))
+            except (TypeError, ValueError):
+                orc_origem = None
+            if (orc_origem and orc_origem.status == 'orcamento'
+                    and (current_user.is_admin() or orc_origem.usuario_id == current_user.id)):
                 orc_origem.status = 'aprovado'
-        
-        # Salva tudo no banco
+
         db.session.add(nova_venda)
-        db.session.commit()
-        
-        # Registra saída no estoque para cada item
+        db.session.flush()
+
+        # Registra a saída no estoque na MESMA transação da venda
         for item in itens_venda_db:
-            movimento = MovimentoEstoque(
+            db.session.add(MovimentoEstoque(
                 produto_id=item.produto_id,
                 quantidade=item.quantidade,
                 tipo_movimento='saida',
                 usuario_id=current_user.id,
                 referencia_id=nova_venda.id,
                 observacao=f'Venda {nova_venda.numero_venda}'
-            )
-            db.session.add(movimento)
+            ))
+
         db.session.commit()
-        
+
         return jsonify({
             'success': 'Venda finalizada com sucesso!',
             'venda_id': nova_venda.id,
             'numero_venda': nova_venda.numero_venda
         })
 
-    except Exception as e:
-        db.session.rollback() # Desfaz qualquer mudança no banco em caso de erro
-        return jsonify({'error': str(e)}), 400
+    except DadosInvalidos as erro:
+        db.session.rollback()
+        return jsonify({'error': str(erro)}), 400
+    except Exception as erro:
+        db.session.rollback()
+        app.logger.exception('Erro ao finalizar venda: %s', erro)
+        return jsonify({'error': 'Erro ao finalizar a venda. Tente novamente.'}), 500
 
 # =============================================================================
 #           INÍCIO DA NOVA ROTA (ORÇAMENTO)
@@ -1793,22 +3057,32 @@ def gerar_orcamento():
     if not caixa_aberto:
         return jsonify({'error': 'Caixa está fechado!'}), 403
 
-    data = request.get_json()
-    
-    if not data or 'itens' not in data or not data['itens']:
-        return jsonify({'error': 'Carrinho vazio'}), 400
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({'error': 'Dados do orçamento inválidos.'}), 400
 
     try:
-        valor_total_orcamento = 0
+        itens = _preparar_itens_venda(data.get('itens'))
+
+        valor_total_orcamento = 0.0
         itens_orcamento_db = []
-        
-        # Gera o número do orçamento
-        numero_orcamento = f"ORC-{int(datetime.now().timestamp())}"
-        
-        # Cria a "Venda" como Orçamento
+        for produto, quantidade in itens:
+            preco_unitario = _money(produto.preco_venda)
+            subtotal = _money(preco_unitario * quantidade)
+            valor_total_orcamento = _money(valor_total_orcamento + subtotal)
+            itens_orcamento_db.append(ItemVenda(
+                produto_id=produto.id,
+                quantidade=quantidade,
+                preco_unitario=preco_unitario,
+                subtotal=subtotal
+            ))
+
+        if valor_total_orcamento <= 0:
+            raise DadosInvalidos('O total do orçamento deve ser maior que zero.')
+
         novo_orcamento = Venda(
-            numero_venda=numero_orcamento,
-            valor_total=0,
+            numero_venda=_gerar_numero_venda('ORC-'),
+            valor_total=valor_total_orcamento,
             valor_pago=0,
             valor_dinheiro=0,
             valor_cartao=0,
@@ -1818,49 +3092,25 @@ def gerar_orcamento():
             status='orcamento',
             usuario_id=current_user.id
         )
-        
-        # Loop nos itens para calcular total (sem deduzir estoque)
-        for item_json in data['itens']:
-            produto = db.session.get(Produto, item_json['id'])
-            quantidade = int(item_json['quantidade'])
-            
-            if not produto:
-                raise Exception(f'Produto ID {item_json["id"]} não encontrado.')
-                
-            # Apenas avisa se não tem estoque, mas permite o orçamento
-            if produto.estoque_atual < quantidade:
-                # Opcional: poderíamos retornar um aviso, mas para orçamento tudo bem
-                pass
-
-            # Calcula subtotal
-            preco_unitario = produto.preco_venda
-            subtotal = preco_unitario * quantidade
-            valor_total_orcamento += subtotal
-            
-            # Cria o ItemVenda
-            novo_item = ItemVenda(
-                produto_id=produto.id,
-                quantidade=quantidade,
-                preco_unitario=preco_unitario,
-                subtotal=subtotal
-            )
-            itens_orcamento_db.append(novo_item)
-
-        novo_orcamento.valor_total = valor_total_orcamento
         novo_orcamento.itens = itens_orcamento_db
-        
+
         db.session.add(novo_orcamento)
         db.session.commit()
-        
+
         return jsonify({
             'success': 'Orçamento gerado com sucesso!',
             'orcamento_id': novo_orcamento.id,
             'numero_orcamento': novo_orcamento.numero_venda
         })
 
-    except Exception as e:
+    except DadosInvalidos as erro:
         db.session.rollback()
-        return jsonify({'error': str(e)}), 400
+        return jsonify({'error': str(erro)}), 400
+    except Exception as erro:
+        db.session.rollback()
+        app.logger.exception('Erro ao gerar orçamento: %s', erro)
+        return jsonify({'error': 'Erro ao gerar o orçamento. Tente novamente.'}), 500
+
 # =============================================================================
 #           FIM DA NOVA ROTA (ORÇAMENTO)
 # =============================================================================
@@ -1955,7 +3205,7 @@ def relatorio_fechamento_caixa():
     caixa_selecionado = 0
     try:
         caixa_selecionado = int(caixa_id_str)
-    except ValueError:
+    except (TypeError, ValueError):
         caixa_selecionado = 0
 
     status_selecionado = request.args.get('status', 'todos')
@@ -2081,7 +3331,10 @@ def exportar_relatorio_fechamento_caixa():
     data_inicio_str = request.args.get('inicio')
     data_fim_str = request.args.get('fim')
     caixa_id_str = request.args.get('caixa_id', '0')
-    caixa_selecionado = int(caixa_id_str)
+    try:
+        caixa_selecionado = int(caixa_id_str)
+    except (TypeError, ValueError):
+        caixa_selecionado = 0
     status_selecionado = request.args.get('status', 'todos')
 
     hoje_local = date.today()
@@ -2192,31 +3445,97 @@ def exportar_relatorio_fechamento_caixa():
 # INICIALIZAÇÃO DO BANCO DE DADOS
 # =============================================================================
 
+def _caminho_banco_sqlite():
+    """Retorna o caminho absoluto do banco SQLite em uso (ou None)."""
+    try:
+        url = db.engine.url
+    except Exception:
+        return None
+    if url.get_backend_name() != 'sqlite' or not url.database:
+        return None
+    if url.database == ':memory:':
+        return None
+    return os.path.abspath(url.database)
+
+
+def fazer_backup_sqlite(manter_dias=30):
+    """Cria backup consistente do banco (inclui WAL) usando a API do SQLite."""
+    import sqlite3
+
+    origem = _caminho_banco_sqlite()
+    if not origem or not os.path.exists(origem):
+        return None
+
+    pasta = os.path.join(os.path.dirname(origem), 'backups')
+    os.makedirs(pasta, exist_ok=True)
+    nome_base = os.path.splitext(os.path.basename(origem))[0]
+    destino = os.path.join(pasta, f"{nome_base}_{datetime.now():%Y-%m-%d}.db")
+    if os.path.exists(destino):
+        return destino
+
+    try:
+        conexao_origem = sqlite3.connect(origem, timeout=30)
+        conexao_destino = sqlite3.connect(destino)
+        try:
+            conexao_origem.backup(conexao_destino)
+        finally:
+            conexao_destino.close()
+            conexao_origem.close()
+        app.logger.info('Backup criado em %s', destino)
+    except Exception as erro:
+        app.logger.exception('Falha ao gerar backup: %s', erro)
+        return None
+
+    # Remove backups mais antigos que o período de retenção
+    limite = datetime.now() - timedelta(days=manter_dias)
+    for nome in os.listdir(pasta):
+        if not nome.endswith('.db'):
+            continue
+        caminho = os.path.join(pasta, nome)
+        try:
+            if datetime.fromtimestamp(os.path.getmtime(caminho)) < limite:
+                os.remove(caminho)
+        except OSError:
+            pass
+
+    return destino
+
+
 def init_db():
-    """Inicializa o banco de dados com dados de exemplo"""
+    """Inicializa/cria o banco de dados e os dados iniciais."""
     with app.app_context():
         # Cria todas as tabelas
         db.create_all()
+
+        # Backup diário automático (uma vez por dia)
+        fazer_backup_sqlite()
         
         # Verifica se já existem usuários
         if not Usuario.query.first():
+            # Credenciais iniciais: use variáveis de ambiente ou anote as
+            # senhas aleatórias exibidas no log.
+            admin_email = os.environ.get('CAIXA_NSG_ADMIN_EMAIL', 'admin@loja.com').strip().lower()
+            admin_senha = os.environ.get('CAIXA_NSG_ADMIN_SENHA') or secrets.token_urlsafe(9)
+            caixa_email = os.environ.get('CAIXA_NSG_CAIXA_EMAIL', 'caixa@loja.com').strip().lower()
+            caixa_senha = os.environ.get('CAIXA_NSG_CAIXA_SENHA') or secrets.token_urlsafe(9)
+
             # Cria usuário administrador
             admin = Usuario(
                 nome='Administrador',
-                email='admin@loja.com',
+                email=admin_email,
                 perfil='admin'
                 # O model usará datetime.now() para data_criacao
             )
-            admin.set_senha('admin123')
+            admin.set_senha(admin_senha)
             
             # Cria usuário caixa
             caixa = Usuario(
                 nome='Operador Caixa',
-                email='caixa@loja.com',
+                email=caixa_email,
                 perfil='caixa'
                 # O model usará datetime.now() para data_criacao
             )
-            caixa.set_senha('caixa123')
+            caixa.set_senha(caixa_senha)
             
             db.session.add(admin)
             db.session.add(caixa)
@@ -2272,13 +3591,16 @@ def init_db():
             
             db.session.commit()
             
+            mensagem = (
+                "BANCO DE DADOS INICIALIZADO COM SUCESSO!\n"
+                f"Admin: {admin_email} / {admin_senha}\n"
+                f"Caixa: {caixa_email} / {caixa_senha}\n"
+                "Anote e altere essas senhas no primeiro acesso."
+            )
             print("=" * 50)
-            print("BANCO DE DADOS INICIALIZADO COM SUCESSO!")
+            print(mensagem)
             print("=" * 50)
-            print("Usuários criados:")
-            print("Admin: admin@loja.com / admin123")
-            print("Caixa: caixa@loja.com / caixa123")
-            print("=" * 50)
+            app.logger.warning(mensagem)
 # =============================================================================
 # EXTRATO DE ESTOQUE (MOVIMENTAÇÕES)
 # =============================================================================
@@ -2341,19 +3663,25 @@ def extrato_estoque():
 if __name__ == '__main__':
     with app.app_context():
         db_path = os.path.join(app.instance_path, 'loja.db')
+        os.makedirs(app.instance_path, exist_ok=True)
         if not os.path.exists(db_path):
             print(f"Banco de dados não encontrado em {db_path}. Inicializando...")
-            os.makedirs(app.instance_path, exist_ok=True)
-            init_db()
         else:
             print(f"Banco de dados encontrado em {db_path}.")
+
+    # Garante tabelas e backup diário também em bancos já existentes
+    init_db()
 
     # =========================================================
     # SERVIDOR PARA REDE MULTI-PDV
     # =========================================================
     import socket
     hostname = socket.gethostname()
-    local_ip = socket.gethostbyname(hostname)
+    try:
+        local_ip = socket.gethostbyname(hostname)
+    except OSError:
+        local_ip = '127.0.0.1'
+
     print("")
     print("=" * 55)
     print("  SISTEMA DE CAIXA - MODO REDE MULTI-PDV")
@@ -2364,10 +3692,17 @@ if __name__ == '__main__':
     print("=" * 55)
     print("")
 
-    app.run(
-        host='0.0.0.0',       # Aceita conexões de qualquer IP da rede
-        port=5000,
-        debug=False,          # DESLIGADO em produção (mais estável)
-        threaded=True,        # Atende múltiplos PDVs simultaneamente
-        use_reloader=False,   # Evita dupla inicialização
-    )
+    # Em produção usa o servidor WSGI waitress (mais estável que o Flask dev).
+    try:
+        from waitress import serve
+        print("Servidor: waitress")
+        serve(app, host='0.0.0.0', port=5000, threads=8)
+    except ImportError:
+        print("Servidor: Flask (instale 'waitress' para produção)")
+        app.run(
+            host='0.0.0.0',       # Aceita conexões de qualquer IP da rede
+            port=5000,
+            debug=False,          # DESLIGADO em produção (mais estável)
+            threaded=True,        # Atende múltiplos PDVs simultaneamente
+            use_reloader=False,   # Evita dupla inicialização
+        )

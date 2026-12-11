@@ -1,7 +1,21 @@
+# Dependências do sistema de caixa
 Flask==2.3.3
 Flask-SQLAlchemy==3.0.5
 Flask-Login==0.6.3
 Werkzeug==2.3.7
-Bootstrap-Flask==2.3.0
-pandas
-openpyxl
+SQLAlchemy==2.0.44
+
+# Servidor WSGI para produção (multi-PDV)
+waitress==3.0.2
+
+# Leitura/exportação de planilhas
+pandas==2.3.3
+openpyxl==3.1.5
+
+# Integração PIX online (Mercado Pago Orders API)
+requests==2.32.5
+
+# Ícone na bandeja do Windows e empacotamento
+pystray==0.19.5
+Pillow==12.2.0
+pyinstaller==6.16.0

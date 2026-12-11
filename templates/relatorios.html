@@ -244,6 +244,7 @@
                     <option value="dinheiro" {% if forma_pgto_selecionada == 'dinheiro' %}selected{% endif %}>Dinheiro</option>
                     <option value="cartao" {% if forma_pgto_selecionada == 'cartao' %}selected{% endif %}>Cartão</option>
                     <option value="pix" {% if forma_pgto_selecionada == 'pix' %}selected{% endif %}>PIX</option>
+                    <option value="multiplo" {% if forma_pgto_selecionada == 'multiplo' %}selected{% endif %}>Múltiplo</option>
                 </select>
             </div>
             
@@ -418,31 +419,33 @@
                                 </td>
                                 <td>{{ venda.operador.nome }}</td>
                                 <td class="no-print">
-                                    <a href="{{ url_for('cupom_venda', venda_id=venda.id) }}" 
-                                       target="_blank" class="btn btn-info btn-sm" title="Ver Cupom">
-                                        <i class="fas fa-receipt"></i>
-                                    </a>
-                                    {% if venda.status != 'cancelada' %}
-                                    <form action="{{ url_for('cancelar_venda', id=venda.id) }}{% if request.query_string %}?{{ request.query_string.decode('utf-8') }}{% endif %}" method="POST" class="d-inline" onsubmit="return confirm('Tem certeza que deseja cancelar esta venda? O estoque será restaurado.');">
-                                        <button type="submit" class="btn btn-danger btn-sm" title="Cancelar Venda">
-                                            <i class="fas fa-times"></i>
+                                    <div class="d-flex gap-1 align-items-center">
+                                        <a href="{{ url_for('cupom_venda', venda_id=venda.id) }}" 
+                                           target="_blank" class="btn btn-info btn-sm" title="Ver Cupom">
+                                            <i class="fas fa-receipt"></i>
+                                        </a>
+                                        {% if venda.status != 'cancelada' %}
+                                        <form action="{{ url_for('cancelar_venda', id=venda.id) }}{% if request.query_string %}?{{ request.query_string.decode('utf-8') }}{% endif %}" method="POST" class="d-inline" onsubmit="return confirm('Tem certeza que deseja cancelar esta venda? O estoque será restaurado.');">
+                                            <button type="submit" class="btn btn-danger btn-sm" title="Cancelar Venda">
+                                                <i class="fas fa-times"></i>
+                                            </button>
+                                        </form>
+                                        
+                                        {% if venda.forma_pagamento in ['dinheiro', 'cartao', 'pix'] %}
+                                        <button type="button" class="btn btn-warning btn-sm btn-alterar-pgto" 
+                                                data-bs-toggle="modal" 
+                                                data-bs-target="#modalAlterarPagamento" 
+                                                data-venda-id="{{ venda.id }}" 
+                                                data-numero-venda="{{ venda.numero_venda }}" 
+                                                data-forma-atual="{{ venda.forma_pagamento }}"
+                                                title="Alterar Pagamento">
+                                            <i class="fas fa-exchange-alt"></i>
                                         </button>
-                                    </form>
-                                    
-                                    {% if venda.forma_pagamento in ['dinheiro', 'cartao', 'pix'] %}
-                                    <button type="button" class="btn btn-warning btn-sm btn-alterar-pgto" 
-                                            data-bs-toggle="modal" 
-                                            data-bs-target="#modalAlterarPagamento" 
-                                            data-venda-id="{{ venda.id }}" 
-                                            data-numero-venda="{{ venda.numero_venda }}" 
-                                            data-forma-atual="{{ venda.forma_pagamento }}"
-                                            title="Alterar Pagamento">
-                                        <i class="fas fa-exchange-alt"></i>
-                                    </button>
-                                    {% endif %}
-                                    {% else %}
-                                    <span class="badge bg-danger">Cancelada</span>
-                                    {% endif %}
+                                        {% endif %}
+                                        {% else %}
+                                        <span class="badge bg-danger">Cancelada</span>
+                                        {% endif %}
+                                    </div>
                                 </td>
                             </tr>
                             {% else %}
