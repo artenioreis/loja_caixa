@@ -1,7 +1,7 @@
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session, make_response
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
 from database import db
-from sqlalchemy import func, or_, update
+from sqlalchemy import func, inspect, or_, text, update
 from models import (Usuario, Produto, Venda, ItemVenda, MovimentoCaixa,
                     Configuracao, MovimentoEstoque, PagamentoPix)
 # Importações de data/hora atualizadas (agora usando APENAS HORA LOCAL)
@@ -664,6 +664,122 @@ def _pix_atualizar_registro(pagamento, info):
         pagamento.erro = None
 
 
+def _pix_encerrar_local(pagamento):
+    """Encerra a cobrança somente no banco, sem depender do Mercado Pago."""
+    pagamento.status_mp = 'canceled'
+    pagamento.status_detalhe = 'canceled'
+    pagamento.qr_code = None
+    pagamento.qr_code_base64 = None
+    db.session.commit()
+
+
+def _pix_estornar_venda(venda):
+    """
+    Estorna no Mercado Pago o valor PIX de uma venda cancelada.
+
+    Devolve um resumo do estorno, ou ``None`` quando a venda não teve PIX
+    online. Levanta ``FalhaPix`` quando o estorno não pode ser confirmado,
+    para que a venda não seja cancelada sem devolver o dinheiro ao cliente.
+    """
+    pagamento = PagamentoPix.query.filter_by(venda_id=venda.id).first()
+    if not pagamento:
+        return None
+
+    rateio = _pagamento_pix_do_registro(pagamento)
+    resumo = {
+        'referencia': pagamento.referencia,
+        'valor': _money(rateio['valor_pix']),
+        'ja_estornado': False,
+        'sem_cobranca': False,
+    }
+
+    if not pagamento.order_id:
+        # PIX manual (QR estático): não existe cobrança online para estornar.
+        resumo['sem_cobranca'] = True
+        return resumo
+
+    if pagamento.status_mp == 'refunded':
+        resumo['ja_estornado'] = True
+        return resumo
+
+    try:
+        order = _mp_requisicao(
+            'POST',
+            f'/v1/orders/{pagamento.order_id}/refund',
+            chave_idempotencia=f'{pagamento.referencia}-refund'
+        )
+        info = _mp_extrair_pagamento(order)
+    except FalhaPix as erro:
+        # Pode ser um estorno repetido (idempotência) ou já concluído antes;
+        # confirma o estado atual da order antes de desistir.
+        try:
+            info = _mp_extrair_pagamento(
+                _mp_requisicao('GET', f'/v1/orders/{pagamento.order_id}')
+            )
+        except FalhaPix:
+            raise erro
+
+        if 'refunded' not in (info.get('status'), info.get('payment_status')):
+            raise erro
+        resumo['ja_estornado'] = True
+
+    _pix_atualizar_registro(pagamento, info)
+    if (info.get('status') == 'refunded'
+            or info.get('payment_status') == 'refunded'
+            or pagamento.status_mp == 'refunded'):
+        pagamento.status_mp = 'refunded'
+        pagamento.status_detalhe = 'refunded'
+    return resumo
+
+
+def _estorno_venda_info(venda):
+    """Resumo do PIX e do estorno para o comprovante de cancelamento."""
+    pagamento = PagamentoPix.query.filter_by(venda_id=venda.id).first()
+    valor_venda_pix = _money(venda.valor_pix)
+    info = {
+        'pagamento': pagamento,
+        'online': False,
+        'valor_pix': valor_venda_pix,
+        'valor_estorno': 0.0,
+        'estornado': False,
+        'referencia': None,
+        'order_id': None,
+        'data_estorno': None,
+        'mensagem': '',
+    }
+
+    if not pagamento:
+        if valor_venda_pix > 0.009:
+            info['mensagem'] = (
+                'PIX manual (sem cobrança online): nenhum estorno automático foi '
+                'realizado.'
+            )
+        return info
+
+    rateio = _pagamento_pix_do_registro(pagamento)
+    info.update({
+        'online': bool(pagamento.order_id),
+        'valor_pix': _money(rateio['valor_pix']),
+        'referencia': pagamento.referencia,
+        'order_id': pagamento.order_id,
+    })
+    if pagamento.order_id:
+        info['valor_estorno'] = _money(rateio['valor_pix'])
+
+    if pagamento.status_mp == 'refunded':
+        info['estornado'] = True
+        info['data_estorno'] = pagamento.atualizado_em
+        info['mensagem'] = 'PIX estornado automaticamente no Mercado Pago.'
+    elif pagamento.order_id:
+        info['mensagem'] = (
+            'Estorno automático não realizado. O valor do PIX deve ser devolvido '
+            'manualmente no Mercado Pago.'
+        )
+    else:
+        info['mensagem'] = 'PIX sem cobrança online: devolver o valor manualmente.'
+    return info
+
+
 def _pix_resposta(pagamento, venda=None, erro=None):
     """Monta o JSON devolvido ao PDV sobre uma cobrança PIX."""
     pago = bool(pagamento.venda_id)
@@ -688,6 +804,101 @@ def _id_orcamento_origem(valor):
         return int(valor) if valor else None
     except (TypeError, ValueError):
         return None
+
+
+def _pagamento_pix_normalizado(dados, valor_total):
+    """
+    Valida o rateio do PIX (integral ou múltiplo) e devolve os valores finais.
+
+    No modo 'multiplo' o Mercado Pago cobra somente a parte informada em
+    ``valor_pix``; o restante (dinheiro/cartão) já foi recebido no caixa.
+    """
+    forma = (dados.get('forma_pagamento') or 'pix').strip().lower()
+    if forma not in ('pix', 'multiplo'):
+        raise DadosInvalidos('Forma de pagamento inválida para PIX online.')
+
+    dinheiro = _money(dados.get('valor_dinheiro', 0) or 0)
+    cartao = _money(dados.get('valor_cartao', 0) or 0)
+    pix = _money(dados.get('valor_pix', 0) or 0)
+
+    if forma == 'pix':
+        return {
+            'forma_pagamento': 'pix',
+            'valor_dinheiro': 0.0,
+            'valor_cartao': 0.0,
+            'valor_pix': valor_total,
+            'valor_pago': valor_total,
+            'troco': 0.0,
+        }
+
+    if dinheiro < 0 or cartao < 0 or pix < 0:
+        raise DadosInvalidos('Os valores de pagamento não podem ser negativos.')
+    if pix <= 0:
+        raise DadosInvalidos('O valor do PIX deve ser maior que zero.')
+    if pix > valor_total + 0.01:
+        raise DadosInvalidos('O valor do PIX não pode ser maior que o total da venda.')
+
+    valor_pago = _money(dinheiro + cartao + pix)
+    if valor_pago < valor_total - 0.01:
+        raise DadosInvalidos('A soma dos múltiplos valores é insuficiente.')
+    troco = _money(valor_pago - valor_total)
+    if troco > dinheiro + 0.01:
+        raise DadosInvalidos('O troco não pode ser maior que o valor pago em dinheiro.')
+
+    return {
+        'forma_pagamento': 'multiplo',
+        'valor_dinheiro': dinheiro,
+        'valor_cartao': cartao,
+        'valor_pix': pix,
+        'valor_pago': valor_pago,
+        'troco': troco,
+    }
+
+
+def _pagamento_pix_do_registro(pagamento):
+    """Recupera o rateio salvo; bancos antigos/valores inválidos caem no PIX integral."""
+    valor_total = _money(pagamento.valor_total)
+    padrao = {
+        'forma_pagamento': 'pix',
+        'valor_dinheiro': 0.0,
+        'valor_cartao': 0.0,
+        'valor_pix': valor_total,
+        'valor_pago': valor_total,
+        'troco': 0.0,
+    }
+
+    if not getattr(pagamento, 'pagamento_json', None):
+        return padrao
+    try:
+        dados = json.loads(pagamento.pagamento_json)
+    except (TypeError, ValueError):
+        return padrao
+    if not isinstance(dados, dict):
+        return padrao
+
+    forma = dados.get('forma_pagamento')
+    if forma not in ('pix', 'multiplo'):
+        return padrao
+
+    dinheiro = _money(dados.get('valor_dinheiro', 0) or 0)
+    cartao = _money(dados.get('valor_cartao', 0) or 0)
+    pix = _money(dados.get('valor_pix', 0) or 0)
+    valor_pago = _money(dinheiro + cartao + pix)
+
+    if pix <= 0 or valor_pago < valor_total - 0.01:
+        return padrao
+    troco = _money(valor_pago - valor_total)
+    if troco > dinheiro + 0.01:
+        return padrao
+
+    return {
+        'forma_pagamento': forma,
+        'valor_dinheiro': dinheiro,
+        'valor_cartao': cartao,
+        'valor_pix': pix,
+        'valor_pago': valor_pago,
+        'troco': troco,
+    }
 
 
 def _pix_finalizar_venda(pagamento):
@@ -749,15 +960,17 @@ def _pix_finalizar_venda(pagamento):
                 pagamento.referencia, valor_total, valor_calculado
             )
 
+        rateio = _pagamento_pix_do_registro(pagamento)
+
         nova_venda = Venda(
             numero_venda=_gerar_numero_venda('V'),
             valor_total=valor_total,
-            valor_pago=valor_total,
-            troco=0.0,
-            valor_dinheiro=0.0,
-            valor_cartao=0.0,
-            valor_pix=valor_total,
-            forma_pagamento='pix',
+            valor_pago=rateio['valor_pago'],
+            troco=rateio['troco'],
+            valor_dinheiro=rateio['valor_dinheiro'],
+            valor_cartao=rateio['valor_cartao'],
+            valor_pix=rateio['valor_pix'],
+            forma_pagamento=rateio['forma_pagamento'],
             status='finalizada',
             usuario_id=pagamento.usuario_id
         )
@@ -2071,8 +2284,11 @@ def relatorios():
                                       .all()
 
     # --- 3. Consulta de Vendas (Detalhe Geral - Cupons) ---
+    # Inclui as vendas canceladas para permitir consultar/reimprimir o cupom
+    # e o comprovante de estorno. Os totais continuam considerando apenas as
+    # vendas finalizadas.
     query_vendas = db.session.query(Venda).filter(
-        Venda.status == 'finalizada',
+        Venda.status.in_(['finalizada', 'cancelada']),
         Venda.data_venda.between(data_inicio, data_fim)
     )
     
@@ -2131,8 +2347,17 @@ def cancelar_venda(id):
     if venda.status == 'cancelada':
         flash('Venda já está cancelada.', 'warning')
         return redirect(url_for('relatorios', **request.args.to_dict()))
-        
+
+    # O administrador pode confirmar o cancelamento mesmo se o estorno falhar
+    # (por exemplo, em vendas de teste/sandbox). Nesse caso o PIX precisa ser
+    # devolvido manualmente no painel do Mercado Pago.
+    sem_estorno = str(request.form.get('sem_estorno', '')).lower() in ('1', 'true', 'sim', 'on')
+    valor_pix = _money(venda.valor_pix)
+
     try:
+        # PIX online: devolve o valor ao cliente antes de cancelar a venda.
+        estorno = None if sem_estorno else _pix_estornar_venda(venda)
+
         # Restaurar estoque
         for item in venda.itens:
             produto = db.session.get(Produto, item.produto_id)
@@ -2152,8 +2377,54 @@ def cancelar_venda(id):
                 
         # Atualizar status da venda
         venda.status = 'cancelada'
+        venda.data_cancelamento = datetime.now()
         db.session.commit()
-        flash(f'Venda {venda.numero_venda} cancelada com sucesso. Estoque restaurado.', 'success')
+
+        mensagem = f'Venda {venda.numero_venda} cancelada com sucesso. Estoque restaurado.'
+        if sem_estorno:
+            mensagem += (' Estorno do PIX NÃO realizado nesta operação: devolva o '
+                         'valor manualmente no Mercado Pago.')
+            app.logger.warning(
+                'Venda %s cancelada sem estorno do PIX (confirmado pelo administrador).',
+                venda.numero_venda
+            )
+            flash(mensagem, 'warning')
+        elif estorno:
+            if estorno['sem_cobranca']:
+                mensagem += ' PIX manual: nenhum estorno automático foi realizado.'
+                flash(mensagem, 'warning')
+            else:
+                extra = ' (já estava estornado)' if estorno['ja_estornado'] else ''
+                mensagem += (f' PIX de R$ {estorno["valor"]:.2f} estornado'
+                             f'{extra} no Mercado Pago.')
+                flash(mensagem, 'success')
+        elif valor_pix > 0.009:
+            mensagem += (' PIX sem cobrança online: nenhum estorno automático foi '
+                         'realizado; devolva o valor manualmente se necessário.')
+            flash(mensagem, 'warning')
+        else:
+            flash(mensagem, 'success')
+
+        # Abre o comprovante de cancelamento/estorno para impressão.
+        filtros = request.args.to_dict()
+        filtros.pop('imprimir', None)
+        return redirect(url_for(
+            'comprovante_cancelamento',
+            venda_id=venda.id,
+            imprimir=1,
+            **filtros
+        ))
+    except FalhaPix as e:
+        db.session.rollback()
+        app.logger.warning(
+            'Estorno PIX da venda %s não realizado: %s', venda.numero_venda, e
+        )
+        return render_template(
+            'cancelar_venda.html',
+            venda=venda,
+            valor_pix=valor_pix,
+            erro=str(e)
+        ), 409
     except Exception as e:
         db.session.rollback()
         flash(f'Erro ao cancelar venda: {str(e)}', 'danger')
@@ -2231,6 +2502,38 @@ def cupom_venda(venda_id):
             
     # Renderiza um novo template 'cupom.html'
     return render_template('cupom.html', venda=venda)
+
+
+@app.route('/venda/comprovante_cancelamento/<int:venda_id>')
+@login_required
+def comprovante_cancelamento(venda_id):
+    """
+    Comprovante de cancelamento da venda, com o resumo do estorno do PIX.
+
+    O cancelamento em Relatórios redireciona para cá com ``imprimir=1``,
+    abrindo a impressão automaticamente. O comprovante também pode ser
+    reimpresso depois pelo botão da lista de cupons.
+    """
+    venda = db.session.get(Venda, venda_id)
+    if not venda:
+        flash('Venda não encontrada.', 'danger')
+        return redirect(url_for('dashboard'))
+
+    # Apenas o admin ou o operador que fez a venda podem ver o comprovante.
+    if not current_user.is_admin() and venda.usuario_id != current_user.id:
+        flash('Acesso não autorizado a este comprovante.', 'danger')
+        return redirect(url_for('vendas'))
+
+    imprimir = str(request.args.get('imprimir', '')).lower() in ('1', 'true', 'sim', 'on')
+    filtros = request.args.to_dict()
+    filtros.pop('imprimir', None)
+    return render_template(
+        'comprovante_cancelamento.html',
+        venda=venda,
+        estorno=_estorno_venda_info(venda),
+        imprimir=imprimir,
+        voltar_url=url_for('relatorios', **filtros),
+    )
 
 
 @app.route('/venda/cupom_orcamento/<int:orcamento_id>')
@@ -2641,6 +2944,10 @@ def api_pix_criar():
         if valor_total <= 0:
             raise DadosInvalidos('O total da venda deve ser maior que zero.')
 
+        # Rateio: PIX integral ou múltiplo (parte em dinheiro/cartão + parte PIX).
+        rateio = _pagamento_pix_normalizado(dados, valor_total)
+        valor_cobranca = _money(rateio['valor_pix'])
+
         # Orçamento de origem só é aceito se existir e pertencer ao operador.
         orcamento_id = _id_orcamento_origem(dados.get('orcamento_origem_id'))
         if orcamento_id:
@@ -2658,6 +2965,7 @@ def api_pix_criar():
             usuario_id=current_user.id,
             valor_total=valor_total,
             itens_json=json.dumps(itens_salvar),
+            pagamento_json=json.dumps(rateio),
             orcamento_origem_id=orcamento_id,
             status_mp='criando',
             expira_em=datetime.now() + timedelta(minutes=minutos)
@@ -2667,12 +2975,12 @@ def api_pix_criar():
 
         corpo = {
             'type': 'online',
-            'total_amount': f'{valor_total:.2f}',
+            'total_amount': f'{valor_cobranca:.2f}',
             'external_reference': referencia,
             'processing_mode': 'automatic',
             'transactions': {
                 'payments': [{
-                    'amount': f'{valor_total:.2f}',
+                    'amount': f'{valor_cobranca:.2f}',
                     'payment_method': {'id': 'pix', 'type': 'bank_transfer'},
                     'expiration_time': expiracao_iso,
                 }]
@@ -2806,7 +3114,12 @@ def api_pix_cancelar(referencia):
 
     if pagamento.order_id and pagamento.status_mp not in PIX_STATUS_ENCERRADO:
         try:
-            order = _mp_requisicao('POST', f'/v1/orders/{pagamento.order_id}/cancel', corpo={})
+            order = _mp_requisicao(
+                'POST',
+                f'/v1/orders/{pagamento.order_id}/cancel',
+                corpo={},
+                chave_idempotencia=f'{pagamento.referencia}-cancel'
+            )
             info = _mp_extrair_pagamento(order)
             _pix_atualizar_registro(pagamento, info)
             if (info.get('status') in PIX_STATUS_APROVADO
@@ -2827,13 +3140,45 @@ def api_pix_cancelar(referencia):
             return jsonify({'error': str(erro)}), 409
         except FalhaPix as erro:
             db.session.rollback()
+            # A cobrança pode já ter expirado/encerrado no Mercado Pago; nesse
+            # caso o cancelamento remoto falha, mas não há mais nada a pagar.
+            # Confere o status atual e, se estiver encerrado, libera o PDV.
+            registro = PagamentoPix.query.filter_by(referencia=referencia).first()
+            info = None
+            if registro and registro.order_id and not registro.venda_id:
+                try:
+                    consulta = _mp_requisicao('GET', f'/v1/orders/{registro.order_id}')
+                    info = _mp_extrair_pagamento(consulta)
+                except FalhaPix:
+                    app.logger.warning(
+                        'PIX %s: não foi possível confirmar o status antes de cancelar.',
+                        referencia
+                    )
+
+            if info:
+                _pix_atualizar_registro(registro, info)
+                aprovado = (info.get('status') in PIX_STATUS_APROVADO
+                            or info.get('payment_status') in PIX_STATUS_APROVADO)
+                if aprovado:
+                    try:
+                        venda = _pix_finalizar_venda(registro)
+                    except DadosInvalidos as erro_venda:
+                        db.session.rollback()
+                        return jsonify({'error': str(erro_venda)}), 409
+                    return jsonify({
+                        'error': 'O pagamento foi aprovado antes do cancelamento; a venda foi registrada.',
+                        'venda_id': venda.id
+                    }), 409
+
+                encerrado = (info.get('status') in PIX_STATUS_ENCERRADO
+                             or info.get('payment_status') in PIX_STATUS_ENCERRADO)
+                if encerrado:
+                    _pix_encerrar_local(registro)
+                    return jsonify({'success': True, 'status': 'canceled'})
+
             return jsonify({'error': str(erro)}), 502
 
-    pagamento.status_mp = 'canceled'
-    pagamento.status_detalhe = 'canceled'
-    pagamento.qr_code = None
-    pagamento.qr_code_base64 = None
-    db.session.commit()
+    _pix_encerrar_local(pagamento)
     return jsonify({'success': True, 'status': 'canceled'})
 
 
@@ -3501,11 +3846,47 @@ def fazer_backup_sqlite(manter_dias=30):
     return destino
 
 
+def _garantir_coluna(tabela, coluna, tipo):
+    """Adiciona uma coluna em tabela existente (ALTER TABLE idempotente)."""
+    try:
+        inspetor = inspect(db.engine)
+        if tabela not in inspetor.get_table_names():
+            return
+        colunas = {coluna_info['name'] for coluna_info in inspetor.get_columns(tabela)}
+    except Exception as erro:
+        app.logger.warning('Não foi possível inspecionar %s: %s', tabela, erro)
+        return
+
+    if coluna in colunas:
+        return
+
+    try:
+        with db.engine.begin() as conexao:
+            conexao.execute(text(f'ALTER TABLE {tabela} ADD COLUMN {coluna} {tipo}'))
+        app.logger.info('Coluna %s adicionada em %s.', coluna, tabela)
+    except Exception as erro:
+        app.logger.error('Falha ao adicionar coluna %s em %s: %s', coluna, tabela, erro)
+
+
+def _migrar_colunas_pix():
+    """
+    Atualiza o esquema de bancos criados por versões anteriores.
+
+    ``db.create_all()`` não altera tabelas existentes, então usamos
+    ALTER TABLE simples e idempotente para o SQLite.
+    """
+    _garantir_coluna('pagamentos_pix', 'pagamento_json', 'TEXT')
+    _garantir_coluna('vendas', 'data_cancelamento', 'DATETIME')
+
+
 def init_db():
     """Inicializa/cria o banco de dados e os dados iniciais."""
     with app.app_context():
         # Cria todas as tabelas
         db.create_all()
+
+        # Atualiza esquema de bancos antigos (colunas novas)
+        _migrar_colunas_pix()
 
         # Backup diário automático (uma vez por dia)
         fazer_backup_sqlite()

@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Comprovante de Cancelamento #{{ venda.numero_venda }}</title>
+    <link href="{{ url_for('static', filename='css/bootstrap.min.css') }}" rel="stylesheet">
+    <link href="{{ url_for('static', filename='css/all.min.css') }}" rel="stylesheet">
+
+    <style>
+        body {
+            background-color: #f4f4f4;
+        }
+        .cupom {
+            width: 380px;
+            margin: 20px auto;
+            padding: 20px;
+            background-color: #fff;
+            border: 1px dashed #ccc;
+            font-family: 'Courier New', Courier, monospace;
+            font-size: 14px;
+            color: #000;
+        }
+        .cupom-header {
+            text-align: center;
+            border-bottom: 1px dashed #ccc;
+            padding-bottom: 10px;
+            margin-bottom: 10px;
+        }
+        .cupom-logo {
+            max-width: 200px;
+            max-height: 80px;
+            margin-bottom: 10px;
+        }
+        .cupom-header h5 {
+            margin: 0;
+            font-weight: bold;
+            font-size: 1.1rem;
+        }
+        .cupom-info {
+            font-size: 0.85rem;
+        }
+        .cupom-body th, .cupom-body td {
+            padding: 2px 0;
+        }
+        .col-produto { text-align: left; width: 55%; }
+        .col-qtd { text-align: center; }
+        .col-vl { text-align: right; }
+        .col-sub { text-align: right; width: 25%; }
+
+        .item-row .nome-produto {
+            font-weight: bold;
+        }
+        .cupom-total {
+            border-top: 1px dashed #ccc;
+            padding-top: 10px;
+            margin-top: 10px;
+            font-size: 1.05rem;
+            font-weight: bold;
+        }
+        .cupom-pagamento {
+            font-size: 0.9rem;
+            font-weight: normal;
+        }
+        .estorno-box {
+            border: 1px dashed #999;
+            padding: 8px;
+            margin-top: 10px;
+            font-size: 0.85rem;
+        }
+        .estorno-box .linha {
+            display: flex;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .estorno-box .rotulo {
+            white-space: nowrap;
+        }
+        .estorno-box .valor {
+            text-align: right;
+            word-break: break-all;
+        }
+        .status-ok {
+            display: inline-block;
+            border: 1px solid #000;
+            padding: 1px 6px;
+            font-weight: bold;
+            font-size: 0.8rem;
+        }
+        .status-pendente {
+            display: inline-block;
+            border: 1px dashed #000;
+            padding: 1px 6px;
+            font-weight: bold;
+            font-size: 0.8rem;
+        }
+        .cupom-footer {
+            text-align: center;
+            margin-top: 20px;
+            font-size: 0.85rem;
+        }
+        .no-print {
+            text-align: center;
+            margin-top: 20px;
+        }
+        .flash-area {
+            width: 380px;
+            margin: 15px auto 0 auto;
+        }
+
+        /* Impressão em bobina térmica (57mm / 58mm) */
+        @media print {
+            @page {
+                size: auto;
+                margin: 0mm;
+            }
+
+            .no-print, .flash-area {
+                display: none;
+            }
+
+            body, html {
+                margin: 0;
+                padding: 0;
+                background-color: #fff;
+                line-height: 1.2;
+            }
+
+            .cupom {
+                width: 55mm;
+                margin: 0;
+                padding: 0;
+                border: none;
+                box-shadow: none;
+                font-size: 10pt;
+                font-family: 'Courier New', Courier, monospace;
+                word-wrap: break-word;
+                font-weight: bold;
+            }
+
+            .cupom-header, .cupom-body, .cupom-total, .cupom-footer, .estorno-box {
+                padding: 0 1mm;
+            }
+
+            .cupom-header {
+                padding-bottom: 3px;
+                margin-bottom: 3px;
+            }
+
+            hr.my-1 {
+                margin-top: 3px !important;
+                margin-bottom: 3px !important;
+                border-top: 1px dashed #000;
+            }
+
+            .cupom-logo {
+                max-width: 35mm;
+                max-height: 25mm;
+                margin-bottom: 5px;
+            }
+
+            .cupom-header p, .cupom-header div {
+                font-size: 9pt;
+                line-height: 1.2;
+            }
+
+            .cupom-header h5 {
+                font-size: 10pt;
+                font-weight: bold;
+                margin-bottom: 3px;
+            }
+
+            .cupom-body, .cupom-body table {
+                font-size: 9pt;
+                line-height: 1.2;
+            }
+
+            .cupom-body table {
+                width: 100%;
+            }
+
+            .cupom-body th, .cupom-body td {
+                padding: 1px 0;
+            }
+
+            .col-produto { text-align: left; width: 40% !important; }
+            .col-qtd { text-align: center; width: 10% !important; }
+            .col-vl { text-align: right; width: 25% !important; }
+            .col-sub { text-align: right; width: 25% !important; }
+
+            .cupom-total {
+                font-size: 10pt;
+                padding-top: 5px;
+                margin-top: 5px;
+                border-top: 1px dashed #000;
+            }
+
+            .cupom-pagamento {
+                font-size: 9pt;
+                margin-top: 2px;
+                font-weight: bold;
+            }
+
+            .estorno-box {
+                margin-top: 5px;
+                padding: 3px 1mm;
+                font-size: 9pt;
+                border: 1px dashed #000;
+            }
+
+            .estorno-box .rotulo,
+            .estorno-box .valor {
+                font-size: 8pt;
+            }
+
+            .status-ok, .status-pendente {
+                font-size: 8pt;
+                padding: 0 2px;
+            }
+
+            .cupom-footer {
+                margin-top: 10px;
+                font-size: 9pt;
+                font-weight: bold;
+            }
+        }
+    </style>
+</head>
+<body>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        <div class="flash-area no-print">
+            {% for category, message in messages %}
+            <div class="alert alert-{{ category }} mb-2 py-2 px-3 small" role="alert">
+                {{ message }}
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    {% endwith %}
+
+    <div class="cupom">
+        <div class="cupom-header">
+            {% if logo_empresa %}
+            <img src="{{ url_for('static', filename=logo_empresa) }}" alt="Logo da Empresa" class="cupom-logo">
+            {% endif %}
+            {% if cupom_linha1 %}<p class="mb-0">{{ cupom_linha1 }}</p>{% endif %}
+            {% if cupom_linha2 %}<p class="mb-0">{{ cupom_linha2 }}</p>{% endif %}
+            {% if cupom_linha3 %}<p class="mb-0">{{ cupom_linha3 }}</p>{% endif %}
+            {% if cupom_linha4 %}<p class="mb-0">{{ cupom_linha4 }}</p>{% endif %}
+            <p class="mb-0 fw-bold mt-1">COMPROVANTE DE CANCELAMENTO</p>
+            <hr class="my-1">
+            <div class="cupom-info text-start">
+                <div><strong>Venda:</strong> #{{ venda.numero_venda }}</div>
+                <div><strong>Data da venda:</strong> {{ venda.data_venda.strftime('%d/%m/%Y %H:%M:%S') }}</div>
+                <div>
+                    <strong>Cancelada em:</strong>
+                    {% if venda.data_cancelamento %}
+                        {{ venda.data_cancelamento.strftime('%d/%m/%Y %H:%M:%S') }}
+                    {% else %}
+                        {{ venda.data_venda.strftime('%d/%m/%Y') }}
+                    {% endif %}
+                </div>
+                <div><strong>Operador:</strong> {{ venda.operador.nome }}</div>
+            </div>
+        </div>
+
+        <div class="cupom-body">
+            <table class="table table-borderless table-sm" style="font-family: 'Courier New', Courier, monospace;">
+                <thead>
+                    <tr>
+                        <th class="col-produto">PRODUTO</th>
+                        <th class="col-qtd">QTD</th>
+                        <th class="col-vl">VL.UN</th>
+                        <th class="col-sub">SUBTOTAL</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for item in venda.itens %}
+                    <tr class="item-row">
+                        <td class="col-produto nome-produto">{{ item.produto.nome }}</td>
+                        <td class="col-qtd fw-bold">{{ item.quantidade }}</td>
+                        <td class="col-vl">{{ "%.2f"|format(item.preco_unitario) }}</td>
+                        <td class="col-sub fw-bold">R$ {{ "%.2f"|format(item.subtotal) }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            <div class="text-center" style="font-size: 0.8rem;">
+                Itens devolvidos ao estoque.
+            </div>
+        </div>
+
+        <div class="cupom-total">
+            <div class="d-flex justify-content-between">
+                <span>TOTAL</span>
+                <span>R$ {{ "%.2f"|format(venda.valor_total) }}</span>
+            </div>
+
+            <div class="cupom-pagamento mt-2">
+                {% if venda.forma_pagamento == 'multiplo' %}
+                <div class="d-flex justify-content-between">
+                    <span>Dinheiro:</span>
+                    <span>R$ {{ "%.2f"|format(venda.valor_dinheiro) }}</span>
+                </div>
+                <div class="d-flex justify-content-between">
+                    <span>Cartão:</span>
+                    <span>R$ {{ "%.2f"|format(venda.valor_cartao) }}</span>
+                </div>
+                <div class="d-flex justify-content-between">
+                    <span>PIX:</span>
+                    <span>R$ {{ "%.2f"|format(venda.valor_pix) }}</span>
+                </div>
+                {% else %}
+                <div class="d-flex justify-content-between">
+                    <span>Forma Pgto:</span>
+                    <span>{{ venda.forma_pagamento|title }}</span>
+                </div>
+                <div class="d-flex justify-content-between">
+                    <span>Valor Pago:</span>
+                    <span>R$ {{ "%.2f"|format(venda.valor_pago) }}</span>
+                </div>
+                <div class="d-flex justify-content-between">
+                    <span>Troco:</span>
+                    <span>R$ {{ "%.2f"|format(venda.troco) }}</span>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+
+        {% if estorno.valor_pix > 0.009 %}
+        <div class="estorno-box">
+            <div class="text-center fw-bold mb-1">ESTORNO DO PIX</div>
+
+            <div class="linha">
+                <span class="rotulo">Valor PIX:</span>
+                <span class="valor">R$ {{ "%.2f"|format(estorno.valor_pix) }}</span>
+            </div>
+
+            {% if estorno.online %}
+            <div class="linha">
+                <span class="rotulo">Valor estornado:</span>
+                <span class="valor">R$ {{ "%.2f"|format(estorno.valor_estorno) }}</span>
+            </div>
+            {% endif %}
+
+            <div class="text-center my-1">
+                {% if estorno.estornado %}
+                    <span class="status-ok">PIX ESTORNADO</span>
+                {% elif estorno.online %}
+                    <span class="status-pendente">ESTORNO NÃO REALIZADO</span>
+                {% else %}
+                    <span class="status-pendente">PIX MANUAL - SEM ESTORNO AUTOMÁTICO</span>
+                {% endif %}
+            </div>
+
+            {% if estorno.estornado and estorno.data_estorno %}
+            <div class="linha">
+                <span class="rotulo">Estornado em:</span>
+                <span class="valor">{{ estorno.data_estorno.strftime('%d/%m/%Y %H:%M') }}</span>
+            </div>
+            {% endif %}
+
+            {% if estorno.referencia %}
+            <div class="linha">
+                <span class="rotulo">Referência:</span>
+                <span class="valor">{{ estorno.referencia }}</span>
+            </div>
+            {% endif %}
+
+            {% if estorno.order_id %}
+            <div class="linha">
+                <span class="rotulo">Order MP:</span>
+                <span class="valor">{{ estorno.order_id }}</span>
+            </div>
+            {% endif %}
+
+            {% if estorno.mensagem %}
+            <div class="mt-1" style="font-size: 0.78rem;">
+                {{ estorno.mensagem }}
+            </div>
+            {% endif %}
+
+            {% if estorno.estornado %}
+            <div class="mt-1" style="font-size: 0.75rem;">
+                O valor pode levar alguns minutos para aparecer na conta do cliente.
+            </div>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        <div class="cupom-footer">
+            <p class="mb-0">Venda cancelada e estoque restaurado.</p>
+            <p class="mb-0">Obrigado!</p>
+        </div>
+    </div>
+
+    <div class="no-print container" style="width: 380px;">
+        <button onclick="window.print()" class="btn btn-primary w-100">
+            <i class="fas fa-print"></i> Imprimir Comprovante
+        </button>
+        <a href="{{ voltar_url }}" class="btn btn-secondary w-100 mt-2">
+            <i class="fas fa-arrow-left"></i> Voltar aos relatórios
+        </a>
+        <button onclick="window.close()" class="btn btn-outline-secondary w-100 mt-2">
+            Fechar Janela
+        </button>
+    </div>
+
+    {% if imprimir %}
+    <script>
+        window.addEventListener('load', function () {
+            window.print();
+        });
+    </script>
+    {% endif %}
+
+</body>
+</html>

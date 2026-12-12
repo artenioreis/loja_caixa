@@ -91,6 +91,7 @@ class Venda(db.Model):
     valor_pix = db.Column(db.Float, default=0.0)
     
     status = db.Column(db.String(20), default='finalizada')  # 'finalizada', 'cancelada'
+    data_cancelamento = db.Column(db.DateTime, nullable=True)
     usuario_id = db.Column(db.Integer, db.ForeignKey('usuarios.id'), nullable=False)
     
     # Relacionamento com itens de venda
@@ -125,6 +126,9 @@ class PagamentoPix(db.Model):
 
     valor_total = db.Column(db.Float, nullable=False)
     itens_json = db.Column(db.Text, nullable=False)
+    # Rateio do pagamento (PIX integral ou múltiplo com PIX parcial).
+    # Fica nulo em registros antigos, que são tratados como PIX integral.
+    pagamento_json = db.Column(db.Text, nullable=True)
     orcamento_origem_id = db.Column(db.Integer, nullable=True)
 
     provedor = db.Column(db.String(20), nullable=False, default='mercadopago')

@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+
+{% block title %}Cancelar venda sem estorno{% endblock %}
+
+{% block content %}
+<div class="container py-4" style="max-width: 760px;">
+    <div class="glass-card p-4">
+        <h4 class="text-danger mb-3">
+            <i class="fas fa-triangle-exclamation me-2"></i> Estorno do PIX não realizado
+        </h4>
+
+        <p>
+            A venda <strong>{{ venda.numero_venda }}</strong>, no valor de
+            <strong>R$ {{ '%.2f'|format(venda.valor_total) }}</strong>, ainda
+            <strong>não foi cancelada</strong> porque o Mercado Pago não confirmou o
+            estorno automático do PIX.
+        </p>
+
+        <div class="alert alert-warning">
+            <div class="mb-1">
+                <strong>Valor pago via PIX:</strong>
+                R$ {{ '%.2f'|format(valor_pix) }}
+            </div>
+            <div>
+                <strong>Motivo informado pelo Mercado Pago:</strong> {{ erro }}
+            </div>
+        </div>
+
+        <p class="text-secondary">
+            Você pode tentar novamente em alguns instantes (alguns pagamentos ficam
+            indisponíveis para estorno logo após a aprovação) ou fazer o estorno
+            manualmente no painel do Mercado Pago. Em ambiente de teste/sandbox, o
+            estorno automático pode não estar disponível.
+        </p>
+        <p class="text-secondary">
+            Se escolher cancelar sem estorno, o estoque será restaurado e a venda será
+            marcada como cancelada, mas o valor do PIX <strong>não</strong> será
+            devolvido automaticamente ao cliente. Depois do cancelamento, o comprovante
+            será aberto automaticamente para impressão.
+        </p>
+
+        <form method="POST" action="{{ url_for('cancelar_venda', id=venda.id) }}{% if request.query_string %}?{{ request.query_string.decode('utf-8') }}{% endif %}" onsubmit="return confirm('Cancelar a venda SEM estornar o PIX? O valor deverá ser devolvido manualmente.');">
+            <input type="hidden" name="sem_estorno" value="1">
+            <div class="d-flex flex-wrap gap-2">
+                <button type="submit" class="btn btn-danger">
+                    <i class="fas fa-times me-1"></i> Cancelar venda sem estorno
+                </button>
+            </div>
+        </form>
+
+        <div class="d-flex flex-wrap gap-2 mt-2">
+            <form method="POST" action="{{ url_for('cancelar_venda', id=venda.id) }}{% if request.query_string %}?{{ request.query_string.decode('utf-8') }}{% endif %}">
+                <button type="submit" class="btn btn-outline-primary">
+                    <i class="fas fa-redo me-1"></i> Tentar estorno novamente
+                </button>
+            </form>
+            <a href="{{ url_for('relatorios') }}{% if request.query_string %}?{{ request.query_string.decode('utf-8') }}{% endif %}" class="btn btn-secondary">
+                <i class="fas fa-arrow-left me-1"></i> Voltar aos relatórios
+            </a>
+        </div>
+    </div>
+</div>
+{% endblock %}

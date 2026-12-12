@@ -128,6 +128,15 @@ O sistema suporta duas modalidades de PIX:
 * **PIX manual:** usa o QR Code estático de `static/images/qrcode_pix_loja.png`.
   O operador confirma a venda manualmente, como antes.
 
+### Pagamento múltiplo com PIX
+
+Na forma de pagamento **Múltiplo**, se a parte em PIX for maior que zero e o PIX
+online estiver ativo, o Mercado Pago cobra **somente o valor digitado em "No PIX"**.
+Exemplo: venda de R$ 20,00 com R$ 10,00 em dinheiro e R$ 10,00 em PIX — o QR Code é
+gerado por R$ 10,00; a venda (R$ 20,00, sendo R$ 10,00 em dinheiro e R$ 10,00 em PIX)
+só é registrada depois que esse PIX for confirmado. O dinheiro é recebido normalmente
+no caixa e a soma dos valores continua validada (troco só pode sair da parte em dinheiro).
+
 ### Como configurar
 
 1. Crie uma aplicação no [painel de desenvolvedores do Mercado Pago](https://www.mercadopago.com.br/developers/panel/app).
@@ -171,6 +180,28 @@ configurado, a assinatura `x-signature` é validada.
 > **Atenção:** se o pagamento for aprovado e o estoque tiver acabado, a venda não é
 > gravada e o Dashboard exibe um alerta vermelho. Nesse caso, faça o estorno no
 > Mercado Pago ou registre a venda manualmente.
+
+### Cancelamento e estorno
+
+Ao cancelar uma venda em **Relatórios → Cupons de vendas**, se ela foi paga com PIX
+online (integral ou parte PIX do múltiplo), o sistema estorna automaticamente no
+Mercado Pago **somente o valor recebido via PIX** antes de restaurar o estoque. O valor
+em dinheiro/cartão do múltiplo continua sendo tratado no caixa.
+
+Se o estorno falhar (por exemplo, sem internet, fora do prazo de 90 dias ou em
+pagamentos de teste/sandbox), a venda **não é cancelada automaticamente**: o sistema
+mostra o motivo e oferece a opção **Cancelar venda sem estorno**, para o administrador
+confirmar e depois devolver o valor manualmente no painel do Mercado Pago. Assim o
+cupom não fica marcado como cancelado sem que o cliente tenha recebido o dinheiro de
+volta. Vendas com PIX manual (QR estático) não têm estorno automático e o aviso é
+exibido no cancelamento.
+
+Depois de concluir o cancelamento, o sistema abre automaticamente o **Comprovante de
+cancelamento** em uma janela de impressão (bobina de 57/58 mm), com os itens devolvidos
+ao estoque, o total da venda e o resumo do estorno do PIX (valor, status, data,
+referência e order do Mercado Pago). O mesmo comprovante pode ser reimpresso depois
+pelo botão de impressão que aparece ao lado da etiqueta **Cancelada** na lista de
+cupons.
 
 ### Teste (sandbox)
 

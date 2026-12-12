@@ -308,6 +308,12 @@
                                     <label for="valor_multiplo_pix" class="form-label text-secondary fw-bold"><i class="fab fa-pix me-1"></i> No PIX (R$):</label>
                                     <input type="number" step="0.01" class="form-control glass-input" id="valor_multiplo_pix" placeholder="0.00">
                                 </div>
+                                {% if pix_online_ativo %}
+                                <small class="text-info d-block">
+                                    <i class="fas fa-circle-info me-1"></i>
+                                    A parte em PIX gera uma cobrança online; a venda só é registrada após a confirmação.
+                                </small>
+                                {% endif %}
                             </div>
                         </div>
                         
@@ -461,6 +467,7 @@ document.addEventListener('DOMContentLoaded', function() {
     let pixPendente = null;       // referência da cobrança em andamento
     let pixPollTimer = null;      // timer do polling
     let pixConcluido = false;     // evita cancelar ao fechar após sucesso
+    let cancelandoPix = false;    // evita cancelamento duplicado por duplo clique
     let pixExpiraEm = null;       // ISO de expiração da cobrança atual
 
     // =========================================================================
@@ -856,7 +863,7 @@ document.addEventListener('DOMContentLoaded', function() {
   .loja div:first-child { font-size: 14px; font-weight: bold; color: #000; }
   h1 { font-size: 16px; margin: 10px 0 2px; text-transform: uppercase; letter-spacing: 0.5px; }
   .valor { font-size: 26px; font-weight: bold; margin: 2px 0 10px; }
-  .qr { width: 40mm; height: 40mm; max-width: 100%; object-fit: contain; image-rendering: pixelated; }
+  .qr { width: 34mm; height: 34mm; max-width: 100%; object-fit: contain; image-rendering: pixelated; }
   .aviso { font-size: 11px; color: #222; margin-top: 8px; }
   .ref { font-size: 10px; color: #555; margin-top: 4px; word-break: break-all; }
   .acoes { margin-top: 14px; }
@@ -964,24 +971,31 @@ document.addEventListener('DOMContentLoaded', function() {
         return response.json();
     }
 
-    async function iniciarCobrancaPix() {
+    async function iniciarCobrancaPix(dadosPagamento) {
         if (pixPendente) return;
 
         btnConfirmarVenda.disabled = true;
         btnConfirmarVenda.innerHTML = '<i class="fas fa-spinner fa-spin me-2"></i> Gerando PIX...';
+        if (campoPixQrcode) campoPixQrcode.style.display = 'block';
+        if (dadosPagamento && dadosPagamento.valor_pix && modalTotalPix) {
+            modalTotalPix.textContent = Number(dadosPagamento.valor_pix).toFixed(2);
+        }
         if (pixAguardando) {
             pixAguardando.style.display = 'block';
             pixAguardando.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i> Gerando cobrança no Mercado Pago...';
         }
 
         try {
+            const payload = {
+                itens: carrinho.map(item => ({ id: item.id, quantidade: item.qtd })),
+                orcamento_origem_id: orcamentoCarregadoId
+            };
+            if (dadosPagamento) Object.assign(payload, dadosPagamento);
+
             const response = await fetch('/api/pix/criar', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    itens: carrinho.map(item => ({ id: item.id, quantidade: item.qtd })),
-                    orcamento_origem_id: orcamentoCarregadoId
-                })
+                body: JSON.stringify(payload)
             });
 
             const resultado = await lerRespostaJson(response);
@@ -1098,12 +1112,21 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     async function cancelarCobrancaPix(silencioso) {
+        if (cancelandoPix) return false;
+
         const referencia = pixPendente;
         pararPollingPix();
 
         if (!referencia) {
             resetPixUi();
             return true;
+        }
+
+        cancelandoPix = true;
+        const textoOriginal = btnCancelarPix ? btnCancelarPix.innerHTML : '';
+        if (btnCancelarPix && !silencioso) {
+            btnCancelarPix.disabled = true;
+            btnCancelarPix.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i> Cancelando...';
         }
 
         try {
@@ -1131,6 +1154,8 @@ document.addEventListener('DOMContentLoaded', function() {
             if (!silencioso) {
                 alert('Cobrança PIX cancelada.');
             }
+            // Fecha a tela de finalizar venda e volta para os itens do carrinho.
+            modalFinalizarVenda.hide();
             return true;
         } catch (erro) {
             console.error('Erro ao cancelar PIX:', erro);
@@ -1139,6 +1164,12 @@ document.addEventListener('DOMContentLoaded', function() {
             }
             iniciarPollingPix(referencia);
             return false;
+        } finally {
+            cancelandoPix = false;
+            if (btnCancelarPix) {
+                btnCancelarPix.disabled = false;
+                btnCancelarPix.innerHTML = textoOriginal;
+            }
         }
     }
 
@@ -1149,13 +1180,8 @@ document.addEventListener('DOMContentLoaded', function() {
         const totalVenda = carrinho.reduce((acc, item) => acc + item.subtotal, 0);
         const formaPagamento = selectFormaPagamento.value;
 
-        // PIX online: gera a cobrança e aguarda a confirmação do Mercado Pago.
-        if (formaPagamento === 'pix' && pixOnlineAtivo) {
-            if (carrinho.length === 0) {
-                alert('Adicione itens ao carrinho antes de finalizar a venda.');
-                return;
-            }
-            await iniciarCobrancaPix();
+        if (carrinho.length === 0) {
+            alert('Adicione itens ao carrinho antes de finalizar a venda.');
             return;
         }
 
@@ -1194,6 +1220,23 @@ document.addEventListener('DOMContentLoaded', function() {
                     return;
                 }
             }
+        }
+
+        // PIX online: cobra o valor integral ou somente a parte PIX do múltiplo.
+        if (pixOnlineAtivo && (formaPagamento === 'pix'
+                || (formaPagamento === 'multiplo' && valorPix > 0))) {
+            if (formaPagamento === 'multiplo') {
+                await iniciarCobrancaPix({
+                    forma_pagamento: 'multiplo',
+                    valor_dinheiro: valorDinheiro,
+                    valor_cartao: valorCartao,
+                    valor_pix: valorPix,
+                    valor_pago: valorPago
+                });
+            } else {
+                await iniciarCobrancaPix();
+            }
+            return;
         }
 
         // Prepara os dados para enviar

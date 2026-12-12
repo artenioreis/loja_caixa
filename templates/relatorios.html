@@ -425,8 +425,9 @@
                                             <i class="fas fa-receipt"></i>
                                         </a>
                                         {% if venda.status != 'cancelada' %}
-                                        <form action="{{ url_for('cancelar_venda', id=venda.id) }}{% if request.query_string %}?{{ request.query_string.decode('utf-8') }}{% endif %}" method="POST" class="d-inline" onsubmit="return confirm('Tem certeza que deseja cancelar esta venda? O estoque será restaurado.');">
-                                            <button type="submit" class="btn btn-danger btn-sm" title="Cancelar Venda">
+                                        {% set pix_online_venda = venda.pagamento_pix|selectattr('order_id')|list %}
+                                        <form action="{{ url_for('cancelar_venda', id=venda.id) }}{% if request.query_string %}?{{ request.query_string.decode('utf-8') }}{% endif %}" method="POST" class="d-inline" onsubmit="return confirm('Tem certeza que deseja cancelar esta venda? O estoque será restaurado.{% if pix_online_venda %} O valor pago via PIX (R$ {{ '%.2f'|format(venda.valor_pix) }}) será estornado no Mercado Pago.{% endif %}');">
+                                            <button type="submit" class="btn btn-danger btn-sm" title="Cancelar Venda{% if pix_online_venda %} (estorna o PIX){% endif %}">
                                                 <i class="fas fa-times"></i>
                                             </button>
                                         </form>
@@ -444,6 +445,11 @@
                                         {% endif %}
                                         {% else %}
                                         <span class="badge bg-danger">Cancelada</span>
+                                        <a href="{{ url_for('comprovante_cancelamento', venda_id=venda.id, imprimir=1) }}"
+                                           target="_blank" class="btn btn-outline-danger btn-sm"
+                                           title="Reimprimir comprovante de cancelamento/estorno">
+                                            <i class="fas fa-print"></i>
+                                        </a>
                                         {% endif %}
                                     </div>
                                 </td>
